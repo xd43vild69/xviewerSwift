@@ -208,6 +208,47 @@ class BrowserSession: ObservableObject {
 
     @Published var fileOperation = FileOperationState()
 
+    // Click tracking para prevenir falsos positivos de doble clic entre diferentes ítems
+    var lastClickURL: URL? = nil
+    var lastClickTime: TimeInterval = 0
+
+    func resetClickTracking() {
+        lastClickURL = nil
+        lastClickTime = 0
+    }
+
+    func handleItemClick(_ item: FileItem, loadFolderAction: (URL) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let isDoubleClick = (lastClickURL == item.url) && ((now - lastClickTime) < NSEvent.doubleClickInterval)
+
+        if isDoubleClick {
+            resetClickTracking()
+            if item.isDirectory {
+                self.activeItemURL = item.url
+                self.selectedItemURLs = [item.url]
+                loadFolderAction(item.url)
+            } else if item.isImage {
+                self.activeItemURL = item.url
+                self.selectedItemURLs = [item.url]
+                self.fullScreenImageURL = item.url
+            }
+        } else {
+            lastClickURL = item.url
+            lastClickTime = now
+            if NSEvent.modifierFlags.contains(.command) || NSEvent.modifierFlags.contains(.shift) {
+                if self.selectedItemURLs.contains(item.url) {
+                    self.selectedItemURLs.remove(item.url)
+                } else {
+                    self.selectedItemURLs.insert(item.url)
+                }
+            } else {
+                self.selectedItemURLs = [item.url]
+            }
+            self.activeItemURL = item.url
+            self.updateSelectionAnchor(item.url)
+        }
+    }
+
     @Published var isShowingDeleteConfirmation = false
     @Published var deleteConfirmationCount = 0
     private var pendingDeleteURLs: [URL] = []
@@ -276,6 +317,8 @@ class BrowserSession: ObservableObject {
         swap(&self.isShowingDeleteConfirmation, &other.isShowingDeleteConfirmation)
         swap(&self.deleteConfirmationCount, &other.deleteConfirmationCount)
         swap(&self.pendingDeleteURLs, &other.pendingDeleteURLs)
+        self.resetClickTracking()
+        other.resetClickTracking()
     }
 
     func copySelectedItemToClipboard() {
@@ -492,15 +535,15 @@ class BrowserSession: ObservableObject {
 
         let itemPath = itemURL.standardizedFileURL.path
         if let index = allItems.firstIndex(where: { $0.url.standardizedFileURL.path == itemPath }) {
-            // 1. Intentar seleccionar la imagen anterior (hacia atrás)
-            for i in stride(from: index - 1, through: 0, by: -1) {
+            // 1. Intentar seleccionar la siguiente imagen (hacia adelante)
+            for i in stride(from: index + 1, to: allItems.count, by: 1) {
                 if !targetPaths.contains(allItems[i].url.standardizedFileURL.path) {
                     return allItems[i].url
                 }
             }
 
-            // 2. Si no hay anterior (estaba en la primera imagen), seleccionar la siguiente
-            for i in stride(from: index + 1, to: allItems.count, by: 1) {
+            // 2. Si no hay siguiente (estaba en la última imagen), seleccionar la anterior (hacia atrás)
+            for i in stride(from: index - 1, through: 0, by: -1) {
                 if !targetPaths.contains(allItems[i].url.standardizedFileURL.path) {
                     return allItems[i].url
                 }
@@ -512,6 +555,7 @@ class BrowserSession: ObservableObject {
     }
 
     func deleteSelectedItem() {
+        resetClickTracking()
         var targets = self.selectedItemURLs
         if let fsURL = self.fullScreenImageURL { targets.insert(fsURL) }
         guard !targets.isEmpty else { return }
@@ -605,6 +649,7 @@ class BrowserSession: ObservableObject {
     }
     
     func moveItem(_ url: URL) {
+        resetClickTracking()
         var targets = self.selectedItemURLs
         if !targets.contains(url) { targets.insert(url) }
 
@@ -805,6 +850,7 @@ class BrowserSession: ObservableObject {
     /// Mueve (por defecto) o copia archivos al directorio destino.
     /// En modo copia los archivos de origen se conservan y la selección no cambia.
     func moveFiles(urls: [URL], to destinationDir: URL, isCopy: Bool = false, completion: (() -> Void)? = nil) {
+        resetClickTracking()
         let operationID = UUID()
         fileOperation.cancellationToken = operationID
 
@@ -912,6 +958,7 @@ class BrowserSession: ObservableObject {
                             return
                         }
                         self.allFolderContents.removeAll(where: { successfullyMoved.contains($0.url) })
+                        self.resetClickTracking()
 
                         let targetFocus = precomputedNextFocus ?? self.computeNextFocus(for: currentFocusURL, excluding: successfullyMoved)
 
@@ -1418,15 +1465,11 @@ class BrowserSession: ObservableObject {
     }
     
     func handleUpArrow(shift: Bool = false) {
-        if self.fullScreenImageURL == nil {
-            navigateGridRow(direction: -1, shift: shift)
-        }
+        navigateGridRow(direction: -1, shift: shift)
     }
     
     func handleDownArrow(shift: Bool = false) {
-        if self.fullScreenImageURL == nil {
-            navigateGridRow(direction: 1, shift: shift)
-        }
+        navigateGridRow(direction: 1, shift: shift)
     }
     
     func navigateToFirst() {
@@ -1462,19 +1505,11 @@ class BrowserSession: ObservableObject {
     }
     
     func handleLeftArrow(shift: Bool = false) {
-        if self.fullScreenImageURL != nil {
-            navigateFullScreen(direction: -1)
-        } else {
-            navigateGrid(direction: -1, shift: shift)
-        }
+        navigateGrid(direction: -1, shift: shift)
     }
     
     func handleRightArrow(shift: Bool = false) {
-        if self.fullScreenImageURL != nil {
-            navigateFullScreen(direction: 1)
-        } else {
-            navigateGrid(direction: 1, shift: shift)
-        }
+        navigateGrid(direction: 1, shift: shift)
     }
     
     func navigateGridRow(direction: Int, shift: Bool) {
@@ -1556,7 +1591,9 @@ class BrowserSession: ObservableObject {
     func navigateFullScreen(direction: Int) {
         guard let currentURL = self.fullScreenImageURL else { return }
         let images = imageItems
-        guard let currentIndex = images.firstIndex(where: { $0.url == currentURL }) else { return }
+        guard let currentIndex = images.firstIndex(where: { 
+            $0.url == currentURL || $0.url.standardized == currentURL.standardized || $0.url.path == currentURL.path 
+        }) else { return }
         
         let newIndex = currentIndex + direction
         if newIndex >= 0 && newIndex < images.count {
@@ -1574,7 +1611,7 @@ class BrowserSession: ObservableObject {
         if let item = self.folderContents.first(where: { $0.url == selected }) {
             if item.isDirectory {
                 loadFolder(url: item.url, sidebarManager: nil)
-            } else {
+            } else if item.isImage {
                 self.fullScreenImageURL = item.url
             }
         }
@@ -1657,7 +1694,8 @@ class BrowserSession: ObservableObject {
         sortItems(items, order: currentSortOrder)
     }
     
-    func loadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool = true) {
+    func loadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool = true, isReload: Bool = false) {
+        resetClickTracking()
         loadTask?.cancel()
         preloadTask?.cancel()
 
@@ -1676,51 +1714,58 @@ class BrowserSession: ObservableObject {
                     // Recursively load home instead
                     let homeURL = FileManager.default.homeDirectoryForCurrentUser
                     await MainActor.run {
-                        self.loadFolder(url: homeURL, sidebarManager: sidebarManager, pushToHistory: pushToHistory)
+                        self.loadFolder(url: homeURL, sidebarManager: sidebarManager, pushToHistory: pushToHistory, isReload: isReload)
                     }
                     return
                 }
 
                 // If connected, proceed with normal loading
                 await MainActor.run {
-                    self.performLoadFolder(url: url, sidebarManager: sidebarManager, pushToHistory: pushToHistory)
+                    self.performLoadFolder(url: url, sidebarManager: sidebarManager, pushToHistory: pushToHistory, isReload: isReload)
                 }
             }
             return
         }
 
-        performLoadFolder(url: url, sidebarManager: sidebarManager, pushToHistory: pushToHistory)
+        performLoadFolder(url: url, sidebarManager: sidebarManager, pushToHistory: pushToHistory, isReload: isReload)
     }
 
-    private func performLoadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool) {
-        // Registrar la visita usando el manager pasado o la referencia guardada,
-        // para que TODA navegación (doble-clic, Enter, subir a padre) cuente.
-        (sidebarManager ?? self.sidebarManager)?.recordRecentVisit(url: url)
-        if let current = self.currentFolderURL, let active = self.activeItemURL {
-            folderHistory[current] = active
-        }
+    func reloadCurrentFolder(sidebarManager: SidebarManager? = nil) {
+        guard let url = currentFolderURL else { return }
+        loadFolder(url: url, sidebarManager: sidebarManager, pushToHistory: false, isReload: true)
+    }
 
-        // Update navigation history for back/forward.
-        // Skipped when called from goBack/goForward since they manage the index themselves.
-        if pushToHistory {
-            navigationHistory = Array(navigationHistory.prefix(navigationIndex + 1))
-            navigationHistory.append(url)
-            navigationIndex = navigationHistory.count - 1
-        }
+    private func performLoadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool, isReload: Bool = false) {
+        if !isReload {
+            // Registrar la visita usando el manager pasado o la referencia guardada,
+            // para que TODA navegación (doble-clic, Enter, subir a padre) cuente.
+            (sidebarManager ?? self.sidebarManager)?.recordRecentVisit(url: url)
+            if let current = self.currentFolderURL, let active = self.activeItemURL {
+                folderHistory[current] = active
+            }
 
-        self.currentFolderURL = url
-        self.filterText = ""
-        self.isFilterBarPresented = false
-        self.allFolderContents = []
-        self.folderContents = []
-        self.otherFileCount = 0
+            // Update navigation history for back/forward.
+            // Skipped when called from goBack/goForward since they manage the index themselves.
+            if pushToHistory {
+                navigationHistory = Array(navigationHistory.prefix(navigationIndex + 1))
+                navigationHistory.append(url)
+                navigationIndex = navigationHistory.count - 1
+            }
 
-        if let savedActive = folderHistory[url] {
-            self.activeItemURL = savedActive
-            self.selectedItemURLs = [savedActive]
-        } else {
-            self.activeItemURL = nil
-            self.selectedItemURLs = []
+            self.currentFolderURL = url
+            self.filterText = ""
+            self.isFilterBarPresented = false
+            self.allFolderContents = []
+            self.folderContents = []
+            self.otherFileCount = 0
+
+            if let savedActive = folderHistory[url] {
+                self.activeItemURL = savedActive
+                self.selectedItemURLs = [savedActive]
+            } else {
+                self.activeItemURL = nil
+                self.selectedItemURLs = []
+            }
         }
 
         var isLocalFolder = true
@@ -1731,7 +1776,7 @@ class BrowserSession: ObservableObject {
         thumbnailLoader.maxTasks = isLocalFolder ? 24 : 6
 
         let showAllFilesLocal = self.showAllFiles
-        loadTask = Task.detached(priority: .userInitiated) { [weak self, isLocalFolder, showAllFilesLocal] in
+        loadTask = Task.detached(priority: .userInitiated) { [weak self, isLocalFolder, showAllFilesLocal, isReload] in
             guard let self else { return }
 
             let keys: [URLResourceKey] = [.isDirectoryKey, .creationDateKey, .contentModificationDateKey, .fileSizeKey, .volumeIsLocalKey, .tagNamesKey]
@@ -1746,8 +1791,10 @@ class BrowserSession: ObservableObject {
                 if Task.isCancelled { return }
                 await MainActor.run {
                     guard self.currentFolderURL == url else { return }
-                    self.allFolderContents = []
-                    self.folderContents = []
+                    if !isReload {
+                        self.allFolderContents = []
+                        self.folderContents = []
+                    }
                     self.showNotification("⏱️ Folder load timed out")
                 }
                 return
@@ -1757,8 +1804,10 @@ class BrowserSession: ObservableObject {
                 if Task.isCancelled { return }
                 await MainActor.run {
                     guard self.currentFolderURL == url else { return }
-                    self.allFolderContents = []
-                    self.folderContents = []
+                    if !isReload {
+                        self.allFolderContents = []
+                        self.folderContents = []
+                    }
                 }
                 return
             }
@@ -1810,17 +1859,19 @@ class BrowserSession: ObservableObject {
                     allItems.append(contentsOf: batch)
                     batch.removeAll(keepingCapacity: true)
 
-                    if Task.isCancelled { return }
+                    if !isReload {
+                        if Task.isCancelled { return }
 
-                    let snapshot = allItems
-                    let countSnapshot = otherCountLocal
-                    await MainActor.run {
-                        guard self.currentFolderURL == url else { return }
-                        self.allFolderContents = snapshot
-                        self.updateFilteredFolderContents()
-                        self.otherFileCount = countSnapshot
-                        if self.activeItemURL == nil {
-                            if let u = self.folderContents.first?.url { self.activeItemURL = u; self.selectedItemURLs = [u] }
+                        let snapshot = allItems
+                        let countSnapshot = otherCountLocal
+                        await MainActor.run {
+                            guard self.currentFolderURL == url else { return }
+                            self.allFolderContents = snapshot
+                            self.updateFilteredFolderContents()
+                            self.otherFileCount = countSnapshot
+                            if self.activeItemURL == nil {
+                                if let u = self.folderContents.first?.url { self.activeItemURL = u; self.selectedItemURLs = [u] }
+                            }
                         }
                     }
                 }
@@ -1837,11 +1888,57 @@ class BrowserSession: ObservableObject {
 
                 await MainActor.run {
                     guard self.currentFolderURL == url else { return }
-                    self.allFolderContents = sortedItems
-                    self.updateFilteredFolderContents()
-                    self.otherFileCount = otherCountLocal
-                    if self.activeItemURL == nil {
-                        if let u = self.folderContents.first?.url { self.activeItemURL = u; self.selectedItemURLs = [u] }
+
+                    let existingPaths = Set(sortedItems.map { $0.url.standardizedFileURL.path })
+                    if let currentActive = self.activeItemURL {
+                        let activePath = currentActive.standardizedFileURL.path
+                        if !existingPaths.contains(activePath) {
+                            // The active item was deleted externally. Find where it was in old contents.
+                            let oldIndex = self.folderContents.firstIndex(where: { $0.url.standardizedFileURL.path == activePath })
+                            self.allFolderContents = sortedItems
+                            self.updateFilteredFolderContents()
+                            self.otherFileCount = otherCountLocal
+
+                            if let oldIdx = oldIndex, !self.folderContents.isEmpty {
+                                let newIndex = min(oldIdx, self.folderContents.count - 1)
+                                let nextURL = self.folderContents[newIndex].url
+                                self.activeItemURL = nextURL
+                                self.selectedItemURLs = [nextURL]
+                            } else {
+                                self.activeItemURL = self.folderContents.first?.url
+                                if let first = self.activeItemURL {
+                                    self.selectedItemURLs = [first]
+                                } else {
+                                    self.selectedItemURLs = []
+                                }
+                            }
+                        } else {
+                            self.allFolderContents = sortedItems
+                            self.updateFilteredFolderContents()
+                            self.otherFileCount = otherCountLocal
+                            self.selectedItemURLs = self.selectedItemURLs.filter { existingPaths.contains($0.standardizedFileURL.path) }
+                            if self.selectedItemURLs.isEmpty {
+                                self.selectedItemURLs = [currentActive]
+                            }
+                        }
+                    } else {
+                        self.allFolderContents = sortedItems
+                        self.updateFilteredFolderContents()
+                        self.otherFileCount = otherCountLocal
+                        if let u = self.folderContents.first?.url {
+                            self.activeItemURL = u
+                            self.selectedItemURLs = [u]
+                        }
+                    }
+
+                    if let fs = self.fullScreenImageURL, !existingPaths.contains(fs.standardizedFileURL.path) {
+                        self.fullScreenImageURL = self.activeItemURL
+                    }
+
+                    if let active = self.activeItemURL {
+                        self.updateMetadata(for: active)
+                    } else {
+                        self.metadataString = ""
                     }
                 }
 
@@ -1878,6 +1975,10 @@ class BrowserSession: ObservableObject {
                     self.allFolderContents = []
                     self.folderContents = []
                     self.otherFileCount = otherCountLocal
+                    self.activeItemURL = nil
+                    self.selectedItemURLs = []
+                    self.fullScreenImageURL = nil
+                    self.metadataString = ""
                 }
             }
         }
@@ -2098,8 +2199,29 @@ class BrowserSession: ObservableObject {
     func recordImageEdit(target: URL, backup: URL) {
         recordOperation(.overwrite(target: target, backup: backup))
         ThumbnailCache.shared.remove(for: target)
-        if let currentFolder = currentFolderURL {
-            loadFolder(url: currentFolder, sidebarManager: nil)
+        if let idx = allFolderContents.firstIndex(where: { 
+            $0.url == target || $0.url.standardized == target.standardized || $0.url.path == target.path 
+        }) {
+            let existing = allFolderContents[idx]
+            var modDate = Date()
+            var size = existing.fileSize
+            if let resourceValues = try? target.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) {
+                modDate = resourceValues.contentModificationDate ?? Date()
+                size = Int64(resourceValues.fileSize ?? 0)
+            }
+            allFolderContents[idx] = FileItem(
+                url: existing.url,
+                name: existing.name,
+                isDirectory: existing.isDirectory,
+                creationDate: existing.creationDate,
+                modificationDate: modDate,
+                fileSize: size,
+                isLocal: existing.isLocal,
+                tagColor: existing.tagColor
+            )
+            updateFilteredFolderContents()
+        } else if let currentFolder = currentFolderURL {
+            loadFolder(url: currentFolder, sidebarManager: nil, pushToHistory: false)
         }
     }
 

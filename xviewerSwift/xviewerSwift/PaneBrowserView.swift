@@ -104,7 +104,13 @@ struct PaneBrowserView: View {
                                     session.setTagColor(color, for: urlsToUpdate)
                                     sidebarManager.updateTagColor(for: targetURL, color: color)
                                 },
-                                onActivatePane: onActivatePane
+                                onActivatePane: onActivatePane,
+                                onItemClick: { clickedItem in
+                                    session.handleItemClick(clickedItem) { url in
+                                        sidebarSelection = nil
+                                        session.loadFolder(url: url, sidebarManager: sidebarManager)
+                                    }
+                                }
                             )
                             .id(item.url)
                         }

@@ -107,22 +107,42 @@ class ThumbnailDiskCache {
     }
 }
 
+final class CachedThumbnail {
+    let image: NSImage
+    let modificationDate: Date
+    let fileSize: Int64
+
+    init(image: NSImage, modificationDate: Date, fileSize: Int64) {
+        self.image = image
+        self.modificationDate = modificationDate
+        self.fileSize = fileSize
+    }
+}
+
 class ThumbnailCache {
     static let shared = ThumbnailCache()
-    private let cache = NSCache<NSURL, NSImage>()
+    private let cache = NSCache<NSURL, CachedThumbnail>()
 
     private init() {
         cache.countLimit = 0
         cache.totalCostLimit = 2 * 1024 * 1024 * 1024  // 2 GB — ~20,000 thumbnails
     }
 
-    func get(for url: URL) -> NSImage? {
-        return cache.object(forKey: url as NSURL)
+    func get(for url: URL, modificationDate: Date? = nil, fileSize: Int64? = nil) -> NSImage? {
+        guard let cached = cache.object(forKey: url as NSURL) else { return nil }
+        if let modDate = modificationDate, let size = fileSize {
+            if cached.modificationDate != modDate || cached.fileSize != size {
+                cache.removeObject(forKey: url as NSURL)
+                return nil
+            }
+        }
+        return cached.image
     }
 
-    func set(_ image: NSImage, for url: URL) {
+    func set(_ image: NSImage, for url: URL, modificationDate: Date = .distantPast, fileSize: Int64 = 0) {
         let cost = image.representations.first.map { $0.pixelsWide * $0.pixelsHigh * 4 } ?? 102_400
-        cache.setObject(image, forKey: url as NSURL, cost: cost)
+        let cached = CachedThumbnail(image: image, modificationDate: modificationDate, fileSize: fileSize)
+        cache.setObject(cached, forKey: url as NSURL, cost: cost)
     }
 
     /// Invalida la entrada de un archivo que acaba de cambiar en disco (la key es sólo la URL).
@@ -142,7 +162,7 @@ extension ThumbnailCache {
     static func load(item: FileItem, using loader: ThumbnailLoader) async -> NSImage? {
         let url = item.url
 
-        if let cached = ThumbnailCache.shared.get(for: url) { return cached }
+        if let cached = ThumbnailCache.shared.get(for: url, modificationDate: item.modificationDate, fileSize: item.fileSize) { return cached }
 
         let diskImg = await Task.detached(priority: .userInitiated) { () -> NSImage? in
             guard !Task.isCancelled else { return nil }
@@ -150,7 +170,7 @@ extension ThumbnailCache {
         }.value
 
         if let img = diskImg {
-            ThumbnailCache.shared.set(img, for: url)
+            ThumbnailCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
             return img
         }
 
@@ -161,7 +181,7 @@ extension ThumbnailCache {
             defer { loader.signal() }
             guard !Task.isCancelled else { return nil }
 
-            if let cached = ThumbnailCache.shared.get(for: url) { return cached }
+            if let cached = ThumbnailCache.shared.get(for: url, modificationDate: item.modificationDate, fileSize: item.fileSize) { return cached }
 
             if item.isLocal {
                 let loadTask = Task.detached(priority: .userInitiated) { () -> NSImage? in
@@ -179,7 +199,7 @@ extension ThumbnailCache {
                 }
                 let img = await withTaskCancellationHandler { await loadTask.value } onCancel: { loadTask.cancel() }
                 guard !Task.isCancelled, let img else { return nil }
-                ThumbnailCache.shared.set(img, for: url)
+                ThumbnailCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
                 Task.detached(priority: .background) {
                     ThumbnailDiskCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
                 }
@@ -205,7 +225,7 @@ extension ThumbnailCache {
                 let embedded = await withTaskCancellationHandler { await embeddedTask.value } onCancel: { embeddedTask.cancel() }
 
                 if let img = embedded {
-                    ThumbnailCache.shared.set(img, for: url)
+                    ThumbnailCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
                     Task.detached(priority: .background) {
                         ThumbnailDiskCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
                     }
@@ -221,7 +241,7 @@ extension ThumbnailCache {
                 let request = QLThumbnailGenerator.Request(fileAt: url, size: size, scale: 2.0, representationTypes: .thumbnail)
                 guard let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return nil }
                 let img = representation.nsImage
-                ThumbnailCache.shared.set(img, for: url)
+                ThumbnailCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
                 Task.detached(priority: .background) {
                     ThumbnailDiskCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
                 }
@@ -369,7 +389,7 @@ struct FileItemView: View {
     
     private func loadThumbnail() async {
         // Check rápido: ¿está en cache ya? (de preload) → mostrar al instante
-        if let cached = ThumbnailCache.shared.get(for: item.url) {
+        if let cached = ThumbnailCache.shared.get(for: item.url, modificationDate: item.modificationDate, fileSize: item.fileSize) {
             self.thumbnail = cached
             return
         }
@@ -384,7 +404,7 @@ struct FileItemView: View {
         } else if !item.isLocal && !Task.isCancelled {
             // Fallback remoto: icono genérico del sistema (solo si no fue cancelado)
             let icon = FileIconCache.shared.icon(forExtension: item.url.pathExtension)
-            ThumbnailCache.shared.set(icon, for: item.url)
+            ThumbnailCache.shared.set(icon, for: item.url, modificationDate: item.modificationDate, fileSize: item.fileSize)
             Task.detached(priority: .background) {
                 ThumbnailDiskCache.shared.set(icon, for: item.url, modificationDate: item.modificationDate, fileSize: item.fileSize)
             }
@@ -398,17 +418,49 @@ class ImmersiveWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-class ImmersiveWindowController {
+struct ScreenInsets {
+    let top: CGFloat
+    let bottom: CGFloat
+    let leading: CGFloat
+    let trailing: CGFloat
+
+    static func current(for window: NSWindow? = nil) -> ScreenInsets {
+        let screen = window?.screen ?? NSApp.keyWindow?.screen ?? NSScreen.main
+        guard let screen = screen else {
+            return ScreenInsets(top: 36, bottom: 20, leading: 20, trailing: 20)
+        }
+        let topDiff = screen.frame.maxY - screen.visibleFrame.maxY
+        let top = max(screen.safeAreaInsets.top, topDiff, 0)
+        let bottomDiff = screen.visibleFrame.minY - screen.frame.minY
+        let bottom = max(screen.safeAreaInsets.bottom, bottomDiff, 0)
+        let leftDiff = screen.visibleFrame.minX - screen.frame.minX
+        let leading = max(screen.safeAreaInsets.left, leftDiff, 0)
+        let rightDiff = screen.frame.maxX - screen.visibleFrame.maxX
+        let trailing = max(screen.safeAreaInsets.right, rightDiff, 0)
+        return ScreenInsets(
+            top: top + 12,
+            bottom: bottom + 12,
+            leading: leading + 16,
+            trailing: trailing + 16
+        )
+    }
+}
+
+class ImmersiveWindowController: NSObject, NSWindowDelegate {
     static let shared = ImmersiveWindowController()
-    private var window: ImmersiveWindow?
+    private(set) var window: ImmersiveWindow?
+    private var onDismiss: (() -> Void)? = nil
     
-    func show<Content: View>(@ViewBuilder content: @escaping () -> Content) {
+    func show<Content: View>(onDismiss: (() -> Void)? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.onDismiss = onDismiss
         if let existingWindow = window {
             if let hostingView = existingWindow.contentView as? NSHostingView<Content> {
                 hostingView.rootView = content()
             } else {
                 existingWindow.contentView = NSHostingView(rootView: content())
             }
+            existingWindow.makeKeyAndOrderFront(nil)
+            existingWindow.makeFirstResponder(existingWindow.contentView)
             return
         }
         
@@ -428,6 +480,7 @@ class ImmersiveWindowController {
         newWindow.hasShadow = false
         newWindow.isReleasedWhenClosed = false
         newWindow.collectionBehavior = [.fullScreenPrimary, .managed]
+        newWindow.delegate = self
         
         newWindow.contentView = NSHostingView(rootView: content())
         
@@ -436,9 +489,34 @@ class ImmersiveWindowController {
         NSApp.activate(ignoringOtherApps: true)
     }
     
+    func ensureKeyWindow() {
+        if let window = window {
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(window.contentView)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func hide() {
-        window?.close()
-        window = nil
+        guard let win = window else {
+            let callback = onDismiss
+            onDismiss = nil
+            callback?()
+            return
+        }
+        self.window = nil
+        win.delegate = nil
+        win.close()
+        let callback = onDismiss
+        onDismiss = nil
+        callback?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        self.window = nil
+        let callback = onDismiss
+        onDismiss = nil
+        callback?()
     }
 }
 
@@ -522,6 +600,7 @@ struct FullScreenImageView: View {
     @State private var notificationMessage: String? = nil
     @State private var backgroundColorIndex: Int = 0
     @State private var isCropping: Bool = false
+    @State private var navigationKeyMonitor: Any? = nil
 
     private let backgroundColors: [Color] = [
         Color.black,           // 100% black
@@ -546,6 +625,7 @@ struct FullScreenImageView: View {
         .zIndex(1)
         .onAppear {
             loadImage(from: url)
+            installNavigationKeyMonitor()
         }
         .onChange(of: url) { oldURL, newURL in
             isCropping = false
@@ -556,10 +636,74 @@ struct FullScreenImageView: View {
             currentFrameIndex = 0
             zoomState.reset()
             loadImage(from: newURL)
+            ImmersiveWindowController.shared.ensureKeyWindow()
         }
         .onDisappear {
             zoomState.monitorsEnabled = true
             stopGIFAnimation()
+            if let monitor = navigationKeyMonitor {
+                NSEvent.removeMonitor(monitor)
+                navigationKeyMonitor = nil
+            }
+        }
+    }
+
+    private var screenInsets: ScreenInsets {
+        ScreenInsets.current(for: ImmersiveWindowController.shared.window)
+    }
+
+    @ViewBuilder
+    private var imageContent: some View {
+        if let frames = gifFrames, !frames.isEmpty {
+            let nsImage = NSImage(cgImage: frames[currentFrameIndex].cgImage, size: .zero)
+            let currentFrame = Image(nsImage: nsImage)
+            if isInverted && isBlackAndWhite {
+                currentFrame
+                    .resizable()
+                    .scaledToFit()
+                    .colorInvert()
+                    .grayscale(1.0)
+            } else if isInverted {
+                currentFrame
+                    .resizable()
+                    .scaledToFit()
+                    .colorInvert()
+            } else if isBlackAndWhite {
+                currentFrame
+                    .resizable()
+                    .scaledToFit()
+                    .grayscale(1.0)
+            } else {
+                currentFrame
+                    .resizable()
+                    .scaledToFit()
+            }
+        } else if let image = nsImage {
+            let currentImage = Image(nsImage: image)
+            if isInverted && isBlackAndWhite {
+                currentImage
+                    .resizable()
+                    .scaledToFit()
+                    .colorInvert()
+                    .grayscale(1.0)
+            } else if isInverted {
+                currentImage
+                    .resizable()
+                    .scaledToFit()
+                    .colorInvert()
+            } else if isBlackAndWhite {
+                currentImage
+                    .resizable()
+                    .scaledToFit()
+                    .grayscale(1.0)
+            } else {
+                currentImage
+                    .resizable()
+                    .scaledToFit()
+            }
+        } else {
+            ProgressView()
+                .controlSize(.large)
         }
     }
 
@@ -569,105 +713,53 @@ struct FullScreenImageView: View {
                 .ignoresSafeArea()
                 .onTapGesture { onClose() }
             
-            if let frames = gifFrames, !frames.isEmpty {
-                // Animated GIF
-                let nsImage = NSImage(cgImage: frames[currentFrameIndex].cgImage, size: .zero)
-                let currentFrame = Image(nsImage: nsImage)
-                Group {
-                    if isInverted && isBlackAndWhite {
-                        currentFrame
-                            .resizable()
-                            .scaledToFit()
-                            .colorInvert()
-                            .grayscale(1.0)
-                    } else if isInverted {
-                        currentFrame
-                            .resizable()
-                            .scaledToFit()
-                            .colorInvert()
-                    } else if isBlackAndWhite {
-                        currentFrame
-                            .resizable()
-                            .scaledToFit()
-                            .grayscale(1.0)
-                    } else {
-                        currentFrame
-                            .resizable()
-                            .scaledToFit()
-                    }
-                }
-            } else if let image = nsImage {
-                // Static image
-                Group {
-                    if isInverted && isBlackAndWhite {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .colorInvert()
-                            .grayscale(1.0)
-                    } else if isInverted {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .colorInvert()
-                    } else if isBlackAndWhite {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .grayscale(1.0)
-                    } else {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                    }
-                }
-                    .scaleEffect(x: isFlippedHorizontal ? -1 : 1, y: 1)
-                    .rotationEffect(.degrees(zoomState.rotationAngle), anchor: .center)
-                    .animation(.easeInOut(duration: 0.2), value: zoomState.rotationAngle)
-                    .padding()
-                    .scaleEffect(max(0.1, zoomState.totalZoom + zoomState.currentZoom))
-                    .offset(x: zoomState.totalOffset.width + zoomState.currentOffset.width, y: zoomState.totalOffset.height + zoomState.currentOffset.height)
-                    .simultaneousGesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                zoomState.currentZoom = value - 1
-                            }
-                            .onEnded { value in
-                                zoomState.totalZoom += zoomState.currentZoom
-                                zoomState.currentZoom = 0
-                                if zoomState.totalZoom <= 1.0 {
-                                    withAnimation(.spring()) {
-                                        zoomState.totalZoom = 1.0
-                                        zoomState.totalOffset = .zero
-                                    }
-                                // Cambio 3: Reducir zoom máximo a 3x (downsampling causa pixelación visible a 5x)
-                                } else if zoomState.totalZoom > 3.0 {
-                                    withAnimation(.spring()) {
-                                        zoomState.totalZoom = 3.0
-                                    }
+            imageContent
+                .scaleEffect(x: isFlippedHorizontal ? -1 : 1, y: 1)
+                .rotationEffect(.degrees(zoomState.rotationAngle), anchor: .center)
+                .animation(.easeInOut(duration: 0.2), value: zoomState.rotationAngle)
+                .padding(.top, screenInsets.top)
+                .padding(.bottom, screenInsets.bottom)
+                .padding(.leading, screenInsets.leading)
+                .padding(.trailing, screenInsets.trailing)
+                .scaleEffect(max(0.1, zoomState.totalZoom + zoomState.currentZoom))
+                .offset(x: zoomState.totalOffset.width + zoomState.currentOffset.width, y: zoomState.totalOffset.height + zoomState.currentOffset.height)
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            zoomState.currentZoom = value - 1
+                        }
+                        .onEnded { value in
+                            zoomState.totalZoom += zoomState.currentZoom
+                            zoomState.currentZoom = 0
+                            if zoomState.totalZoom <= 1.0 {
+                                withAnimation(.spring()) {
+                                    zoomState.totalZoom = 1.0
+                                    zoomState.totalOffset = .zero
+                                }
+                            // Cambio 3: Reducir zoom máximo a 3x (downsampling causa pixelación visible a 5x)
+                            } else if zoomState.totalZoom > 3.0 {
+                                withAnimation(.spring()) {
+                                    zoomState.totalZoom = 3.0
                                 }
                             }
-                    )
-                    .simultaneousGesture(
-                        DragGesture()
-                            .onChanged { value in
-                                if zoomState.totalZoom > 1.0 {
-                                    zoomState.currentOffset = value.translation
-                                }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture()
+                        .onChanged { value in
+                            if zoomState.totalZoom > 1.0 {
+                                zoomState.currentOffset = value.translation
                             }
-                            .onEnded { value in
-                                if zoomState.totalZoom > 1.0 {
-                                    zoomState.totalOffset.width += zoomState.currentOffset.width
-                                    zoomState.totalOffset.height += zoomState.currentOffset.height
-                                    zoomState.currentOffset = .zero
-                                }
+                        }
+                        .onEnded { value in
+                            if zoomState.totalZoom > 1.0 {
+                                zoomState.totalOffset.width += zoomState.currentOffset.width
+                                zoomState.totalOffset.height += zoomState.currentOffset.height
+                                zoomState.currentOffset = .zero
                             }
-                    )
-                    .onTapGesture { onClose() }
-            } else {
-                ProgressView()
-                    .controlSize(.large)
-            }
+                        }
+                )
+                .onTapGesture { onClose() }
             
             if showUI {
                 VStack {
@@ -703,6 +795,10 @@ struct FullScreenImageView: View {
                         }
                     }
                 }
+                .padding(.top, screenInsets.top)
+                .padding(.bottom, screenInsets.bottom)
+                .padding(.leading, screenInsets.leading)
+                .padding(.trailing, screenInsets.trailing)
             } else {
                 // Invisible button to capture Escape when UI is hidden
                 Button(action: { onClose() }) { Text("") }
@@ -774,6 +870,8 @@ struct FullScreenImageView: View {
                             .transition(.opacity)
                     }
                 }
+                .padding(.bottom, screenInsets.bottom)
+                .padding(.trailing, screenInsets.trailing)
             }
         }
     }
@@ -795,15 +893,61 @@ struct FullScreenImageView: View {
     private func exitCropMode() {
         isCropping = false
         zoomState.monitorsEnabled = true
+        ImmersiveWindowController.shared.ensureKeyWindow()
     }
 
     private func finishCrop(backup: URL) {
         exitCropMode()
+        isFlippedHorizontal = false
         ThumbnailCache.shared.remove(for: url)
         nsImage = nil
         loadImage(from: url)
         onImageEdited?(url, backup)
         showNotification("✅ Image cropped")
+        ImmersiveWindowController.shared.ensureKeyWindow()
+    }
+
+    private func installNavigationKeyMonitor() {
+        guard navigationKeyMonitor == nil else { return }
+        navigationKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Si está en modo recorte, dejar que CropEditorView maneje sus propios atajos
+            guard !self.isCropping else { return event }
+
+            let flags = event.modifierFlags
+            let isCommand = flags.contains(.command)
+            let isOption = flags.contains(.option)
+            let isControl = flags.contains(.control)
+
+            // Navegación con flechas, Escape o 'c' sin modificadores de comando/opción/control
+            if !isCommand && !isOption && !isControl {
+                switch event.keyCode {
+                case 123, 126: // Flecha izquierda (123) o Flecha arriba (126)
+                    self.navigateImage(-1)
+                    return nil
+                case 124, 125: // Flecha derecha (124) o Flecha abajo (125)
+                    self.navigateImage(1)
+                    return nil
+                case 53: // Escape
+                    self.onClose()
+                    return nil
+                case 8: // Tecla 'c'
+                    self.enterCropMode()
+                    return nil
+                case 49: // Barra espaciadora
+                    self.onClose()
+                    return nil
+                default:
+                    break
+                }
+            } else if isCommand && !isOption && !isControl {
+                if event.keyCode == 13 { // ⌘W
+                    self.onClose()
+                    return nil
+                }
+            }
+
+            return event
+        }
     }
 
     private func stopGIFAnimation() {
@@ -846,37 +990,10 @@ struct FullScreenImageView: View {
                     self.startGIFAnimation(frames)
                 }
             } else {
-                var isSMB = false
-                var stat = statfs()
-                if statfs(url.path, &stat) == 0 {
-                    let fsType = withUnsafePointer(to: &stat.f_fstypename) {
-                        $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
-                    }
-                    isSMB = (fsType == "smbfs") || ((stat.f_flags & UInt32(MNT_LOCAL)) == 0)
-                }
-                if !isSMB {
-                    let pathString = url.path.lowercased()
-                    isSMB = pathString.contains("/volumes/") && (pathString.contains("smb") || pathString.contains("cifs"))
-                }
-
-                var loadedImage: NSImage? = nil
-
-                if isSMB {
-                    // Estrategia SMB: primero thumb EXIF (rápido, ~30KB), luego downsampling
-                    if let embeddedThumb = self.extractEmbeddedThumbnail(imageAt: url) {
-                        loadedImage = embeddedThumb
-                    } else {
-                        // Fallback: downsampling si no hay thumb embebido
-                        let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1920, height: 1080)
-                        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-                        loadedImage = self.downsample(imageAt: url, to: screenSize, scale: scale)
-                    }
-                } else {
-                    // Estrategia Local: downsampling directo (mejor calidad que thumb EXIF)
-                    let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1920, height: 1080)
-                    let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-                    loadedImage = self.downsample(imageAt: url, to: screenSize, scale: scale)
-                }
+                // Downsampling adaptativo a resolución de pantalla (optimiza RAM y latencia sin perder calidad)
+                let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1920, height: 1080)
+                let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+                var loadedImage = self.downsample(imageAt: url, to: screenSize, scale: scale)
 
                 // Fallback final: si todo falla, cargar imagen completa (raro)
                 if loadedImage == nil {
@@ -970,19 +1087,6 @@ struct FullScreenImageView: View {
         backgroundColorIndex = (backgroundColorIndex + 1) % backgroundColors.count
         let colorNames = ["Black", "75% Black", "Gray", "25% Black", "White"]
         showNotification("🎨 \(colorNames[backgroundColorIndex])")
-    }
-
-    // Cambio 5: Extraer thumbnail EXIF embebido para SMB (fallback rápido)
-    private func extractEmbeddedThumbnail(imageAt url: URL) -> NSImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,  // Solo thumb embebido, sin decodificar
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 160
-        ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        else { return nil }
-        return NSImage(cgImage: cgImage, size: NSZeroSize)
     }
 
     // Cambio 2A: Downsampling adaptativo para prevenir OOM (93% reducción de RAM)
@@ -1103,6 +1207,7 @@ struct CompareView: View {
     @State private var isFlippedHorizontal = false
 
     var body: some View {
+        let insets = ScreenInsets.current(for: ImmersiveWindowController.shared.window)
         ZStack {
             Color.black.ignoresSafeArea()
             HStack(spacing: 0) {
@@ -1116,6 +1221,11 @@ struct CompareView: View {
                                   isBlackAndWhite: isBlackAndWhite,
                                   isFlippedHorizontal: isFlippedHorizontal)
             }
+            .padding(.top, insets.top)
+            .padding(.bottom, insets.bottom)
+            .padding(.leading, insets.leading)
+            .padding(.trailing, insets.trailing)
+
             VStack {
                 HStack {
                     Spacer()
@@ -1128,6 +1238,10 @@ struct CompareView: View {
                 }
                 Spacer()
             }
+            .padding(.top, insets.top)
+            .padding(.bottom, insets.bottom)
+            .padding(.leading, insets.leading)
+            .padding(.trailing, insets.trailing)
             Button { isInverted.toggle() } label: { Text("") }
                 .keyboardShortcut("i", modifiers: [.command]).opacity(0)
             Button { isBlackAndWhite.toggle() } label: { Text("") }
@@ -1288,6 +1402,7 @@ struct GridItemCell: View {
     let compareAction: () -> Void
     var setTagColorAction: ((URL, FinderColor?) -> Void)? = nil
     var onActivatePane: (() -> Void)? = nil
+    var onItemClick: ((FileItem) -> Void)? = nil
 
     @State private var isTargeted: Bool = false
 
@@ -1317,31 +1432,23 @@ struct GridItemCell: View {
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
         )
         .help(item.url.lastPathComponent)
-        .onTapGesture(count: 2) {
+        .onTapGesture {
             onActivatePane?()
-            if item.isDirectory {
-                activeItemURL = item.url
-                selectedItemURLs = [item.url]
-                loadFolderAction(item.url)
-            } else if item.isImage {
-                activeItemURL = item.url
-                selectedItemURLs = [item.url]
-                fullScreenImageURL = item.url
-            }
-        }
-        .onTapGesture(count: 1) {
-            onActivatePane?()
-            if NSEvent.modifierFlags.contains(.command) || NSEvent.modifierFlags.contains(.shift) {
-                if selectedItemURLs.contains(item.url) {
-                    selectedItemURLs.remove(item.url)
-                } else {
-                    selectedItemURLs.insert(item.url)
-                }
+            if let onItemClick = onItemClick {
+                onItemClick(item)
             } else {
-                selectedItemURLs = [item.url]
+                if NSEvent.modifierFlags.contains(.command) || NSEvent.modifierFlags.contains(.shift) {
+                    if selectedItemURLs.contains(item.url) {
+                        selectedItemURLs.remove(item.url)
+                    } else {
+                        selectedItemURLs.insert(item.url)
+                    }
+                } else {
+                    selectedItemURLs = [item.url]
+                }
+                activeItemURL = item.url
+                updateSelectionAnchorAction(item.url)
             }
-            activeItemURL = item.url
-            updateSelectionAnchorAction(item.url)
         }
         .frame(maxWidth: .infinity)
         .frame(height: GridLayout.cellHeight)
@@ -1733,7 +1840,16 @@ struct WorkspaceView: View {
         }
     }
 
-        @State private var eventMonitor: Any?
+    private func reloadActivePane() {
+        let active = activeSession()
+        active.reloadCurrentFolder(sidebarManager: sidebarManager)
+        if isSplitViewEnabled && session.currentFolderURL == sessionRight.currentFolderURL {
+            let other = (active === session) ? sessionRight : session
+            other.reloadCurrentFolder(sidebarManager: sidebarManager)
+        }
+    }
+
+    @State private var eventMonitor: Any?
 
     private func setupKeyboardMonitor() {
         if eventMonitor == nil {
@@ -1801,6 +1917,9 @@ struct WorkspaceView: View {
                         return nil
                     } else if chars == "z" {
                         activeSession().undoLastAction()
+                        return nil
+                    } else if chars == "r" && !shiftPressed && !optionPressed && !controlPressed {
+                        reloadActivePane()
                         return nil
                     }
                 }
@@ -2112,84 +2231,88 @@ struct WorkspaceView: View {
             }) { Text("") }
                 .keyboardShortcut(.tab, modifiers: [])
                 .opacity(0)
-                
-            
-            Button(action: {
-                if isSplitViewEnabled {
-                    moveSelectionToOtherPane(direction: .right)
-                }
-            }) { Text("") }
-                .keyboardShortcut(.rightArrow, modifiers: [.option])
-                .opacity(0)
-                
-            Button(action: {
-                if isSplitViewEnabled {
-                    moveSelectionToOtherPane(direction: .left)
-                }
-            }) { Text("") }
-                .keyboardShortcut(.leftArrow, modifiers: [.option])
-                .opacity(0)
+                .focusable(false)
 
             Button(action: { activeSession().handleUpArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
                 .keyboardShortcut(.upArrow, modifiers: [])
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().handleDownArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
                 .keyboardShortcut(.downArrow, modifiers: [])
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().handleLeftArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
                 .keyboardShortcut(.leftArrow, modifiers: [])
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().handleRightArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
                 .keyboardShortcut(.rightArrow, modifiers: [])
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().handleEnter() }) { Text("") }
                 .keyboardShortcut(.space, modifiers: [])
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().handleEnter() }) { Text("") }
                 .keyboardShortcut(.return, modifiers: [])
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().handleEnter() }) { Text("") }
                 .keyboardShortcut(.downArrow, modifiers: [.command])
                 .opacity(0)
+                .focusable(false)
                 
 
             Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
                 .keyboardShortcut(KeyEquivalent("\u{7F}"), modifiers: []) // Backspace
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
                 .keyboardShortcut(KeyEquivalent("\u{7F}"), modifiers: [.command]) // Cmd + Backspace
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
                 .keyboardShortcut(.delete, modifiers: []) // Forward Delete
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
                 .keyboardShortcut(.delete, modifiers: [.command]) // Cmd + Forward Delete
                 .opacity(0)
+                .focusable(false)
                 
             Button(action: { activeSession().selectAllItems() }) { Text("") }
                 .keyboardShortcut("a", modifiers: [.command])
                 .opacity(0)
+                .focusable(false)
 
             Button(action: { activeSession().selectAllItemsAndFolders() }) { Text("") }
                 .keyboardShortcut("a", modifiers: [.command, .control])
                 .opacity(0)
+                .focusable(false)
 
             Button(action: { activeSession().createNewFolder() }) { Text("") }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .opacity(0)
+                .focusable(false)
 
             Button(action: { mountConfiguredServer() }) { Text("") }
                 .keyboardShortcut("k", modifiers: [.command])
                 .opacity(0)
+                .focusable(false)
+
+            Button(action: { reloadActivePane() }) { Text("") }
+                .keyboardShortcut("r", modifiers: [.command])
+                .opacity(0)
+                .focusable(false)
         }
     }
 
@@ -2511,7 +2634,9 @@ struct WorkspaceView: View {
             }
             .onChange(of: session.fullScreenImageURL) { _, newURL in
                 if let url = newURL {
-                    ImmersiveWindowController.shared.show {
+                    ImmersiveWindowController.shared.show(onDismiss: {
+                        session.fullScreenImageURL = nil
+                    }) {
                         FullScreenImageView(url: url, onClose: { session.fullScreenImageURL = nil },
                                             navigateImage: { session.navigateFullScreen(direction: $0) },
                                             onImageEdited: { edited, backup in
@@ -2528,7 +2653,9 @@ struct WorkspaceView: View {
         view = AnyView(view
             .onChange(of: sessionRight.fullScreenImageURL) { _, newURL in
                 if let url = newURL {
-                    ImmersiveWindowController.shared.show {
+                    ImmersiveWindowController.shared.show(onDismiss: {
+                        sessionRight.fullScreenImageURL = nil
+                    }) {
                         FullScreenImageView(url: url, onClose: { sessionRight.fullScreenImageURL = nil },
                                             navigateImage: { sessionRight.navigateFullScreen(direction: $0) },
                                             onImageEdited: { edited, backup in
@@ -2542,7 +2669,9 @@ struct WorkspaceView: View {
             }
             .onChange(of: session.compareImageURLs) { _, newURLs in
                 if let urls = newURLs, urls.count == 2 {
-                    ImmersiveWindowController.shared.show {
+                    ImmersiveWindowController.shared.show(onDismiss: {
+                        session.compareImageURLs = nil
+                    }) {
                         CompareView(urlA: urls[0], urlB: urls[1], onClose: { session.compareImageURLs = nil })
                     }
                 } else if newURLs == nil && session.fullScreenImageURL == nil {
@@ -2551,7 +2680,9 @@ struct WorkspaceView: View {
             }
             .onChange(of: sessionRight.compareImageURLs) { _, newURLs in
                 if let urls = newURLs, urls.count == 2 {
-                    ImmersiveWindowController.shared.show {
+                    ImmersiveWindowController.shared.show(onDismiss: {
+                        sessionRight.compareImageURLs = nil
+                    }) {
                         CompareView(urlA: urls[0], urlB: urls[1], onClose: { sessionRight.compareImageURLs = nil })
                     }
                 } else if newURLs == nil && sessionRight.fullScreenImageURL == nil {
@@ -2563,7 +2694,9 @@ struct WorkspaceView: View {
         view = AnyView(view
             .onChange(of: crossPaneCompareURLs) { _, newURLs in
                 if let urls = newURLs, urls.count == 2 {
-                    ImmersiveWindowController.shared.show {
+                    ImmersiveWindowController.shared.show(onDismiss: {
+                        crossPaneCompareURLs = nil
+                    }) {
                         CompareView(urlA: urls[0], urlB: urls[1], onClose: { crossPaneCompareURLs = nil })
                     }
                 } else if newURLs == nil
@@ -2784,16 +2917,6 @@ struct WorkspaceView: View {
                     }
                 }
                 updateWindowTitle()
-
-                if let fsURL = session.fullScreenImageURL {
-                    ImmersiveWindowController.shared.show {
-                        FullScreenImageView(url: fsURL, onClose: { session.fullScreenImageURL = nil },
-                                            navigateImage: { session.navigateFullScreen(direction: $0) },
-                                            onImageEdited: { edited, backup in
-                                                session.recordImageEdit(target: edited, backup: backup)
-                                            })
-                    }
-                }
             }
             .onDisappear {
                 if let monitor = eventMonitor {
@@ -2805,6 +2928,15 @@ struct WorkspaceView: View {
                 }
             }
             .onChange(of: activeSession().currentFolderURL) { _, _ in updateWindowTitle() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notif in
+                guard let win = notif.object as? NSWindow,
+                      win != ImmersiveWindowController.shared.window else { return }
+                if session.fullScreenImageURL != nil || sessionRight.fullScreenImageURL != nil {
+                    session.fullScreenImageURL = nil
+                    sessionRight.fullScreenImageURL = nil
+                    ImmersiveWindowController.shared.hide()
+                }
+            }
     }
 
     }
@@ -3004,7 +3136,9 @@ struct ContentView: View {
         NSApp.activate(ignoringOtherApps: true)
 
         DispatchQueue.main.async {
-            ImmersiveWindowController.shared.show {
+            ImmersiveWindowController.shared.show(onDismiss: {
+                tab.session.fullScreenImageURL = nil
+            }) {
                 FullScreenImageView(
                     url: url,
                     onClose: { tab.session.fullScreenImageURL = nil },

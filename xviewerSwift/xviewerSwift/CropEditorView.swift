@@ -63,18 +63,19 @@ struct CropTransform: Equatable {
 enum CropGeometry {
 
     /// Convierte un punto del espacio del bounding box rotado al espacio de la imagen original.
-    static func imagePoint(_ q: CGPoint, bounds: CGSize, image: CGSize, radians: CGFloat) -> CGPoint {
+    static func imagePoint(_ q: CGPoint, bounds: CGSize, image: CGSize, radians: CGFloat, flipH: Bool = false) -> CGPoint {
         let x = q.x - bounds.width / 2
         let y = q.y - bounds.height / 2
         let c = cos(radians), s = sin(radians)
         // Rotación inversa (-θ) en espacio y-abajo.
-        let px = x * c + y * s
+        var px = x * c + y * s
         let py = -x * s + y * c
+        if flipH { px = -px }
         return CGPoint(x: px + image.width / 2, y: py + image.height / 2)
     }
 
     /// ¿Las 4 esquinas del rect caen dentro de la imagen original?
-    static func isContained(_ rect: CGRect, bounds: CGSize, image: CGSize, radians: CGFloat) -> Bool {
+    static func isContained(_ rect: CGRect, bounds: CGSize, image: CGSize, radians: CGFloat, flipH: Bool = false) -> Bool {
         guard rect.width > 0, rect.height > 0 else { return false }
         let eps: CGFloat = 1e-6
         let corners = [
@@ -82,7 +83,7 @@ enum CropGeometry {
             CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)
         ]
         for corner in corners {
-            let p = imagePoint(corner, bounds: bounds, image: image, radians: radians)
+            let p = imagePoint(corner, bounds: bounds, image: image, radians: radians, flipH: flipH)
             if p.x < -eps || p.y < -eps || p.x > image.width + eps || p.y > image.height + eps {
                 return false
             }
@@ -92,12 +93,12 @@ enum CropGeometry {
 
     /// Encoge el rect alrededor de su centro hasta que quepa dentro de la imagen rotada.
     /// Si su centro cae fuera de la imagen, reintenta desde el centro del bounding box.
-    static func shrinkToFit(_ rect: CGRect, bounds: CGSize, image: CGSize, radians: CGFloat) -> CGRect {
-        if isContained(rect, bounds: bounds, image: image, radians: radians) { return rect }
+    static func shrinkToFit(_ rect: CGRect, bounds: CGSize, image: CGSize, radians: CGFloat, flipH: Bool = false) -> CGRect {
+        if isContained(rect, bounds: bounds, image: image, radians: radians, flipH: flipH) { return rect }
 
         func search(around center: CGPoint) -> CGRect? {
             let probe = CGRect(x: center.x - 0.0005, y: center.y - 0.0005, width: 0.001, height: 0.001)
-            guard isContained(probe, bounds: bounds, image: image, radians: radians) else { return nil }
+            guard isContained(probe, bounds: bounds, image: image, radians: radians, flipH: flipH) else { return nil }
             var lo: CGFloat = 0, hi: CGFloat = 1
             for _ in 0..<26 {
                 let mid = (lo + hi) / 2
@@ -105,7 +106,7 @@ enum CropGeometry {
                                        y: center.y - rect.height * mid / 2,
                                        width: rect.width * mid,
                                        height: rect.height * mid)
-                if isContained(candidate, bounds: bounds, image: image, radians: radians) { lo = mid } else { hi = mid }
+                if isContained(candidate, bounds: bounds, image: image, radians: radians, flipH: flipH) { lo = mid } else { hi = mid }
             }
             return CGRect(x: center.x - rect.width * lo / 2,
                           y: center.y - rect.height * lo / 2,
@@ -118,7 +119,7 @@ enum CropGeometry {
     }
 
     /// Rect máximo con la proporción dada, centrado en el bounding box.
-    static func maximalRect(ratio: CGFloat?, bounds: CGSize, image: CGSize, radians: CGFloat) -> CGRect {
+    static func maximalRect(ratio: CGFloat?, bounds: CGSize, image: CGSize, radians: CGFloat, flipH: Bool = false) -> CGRect {
         let targetRatio = ratio ?? (bounds.width / bounds.height)
         var width = bounds.width
         var height = width / targetRatio
@@ -128,7 +129,7 @@ enum CropGeometry {
         }
         let seed = CGRect(x: (bounds.width - width) / 2, y: (bounds.height - height) / 2,
                           width: width, height: height)
-        return shrinkToFit(seed, bounds: bounds, image: image, radians: radians)
+        return shrinkToFit(seed, bounds: bounds, image: image, radians: radians, flipH: flipH)
     }
 
     /// Reubica un rect al girar el bounding box 90° (clockwise = true) manteniendo el encuadre.
@@ -250,6 +251,7 @@ struct CropEditorView: View {
                 VStack {
                     Spacer()
                     controlBar
+                        .padding(.bottom, ScreenInsets.current(for: ImmersiveWindowController.shared.window).bottom)
                 }
 
                 if isSaving {
@@ -290,12 +292,13 @@ struct CropEditorView: View {
 
     private func makeLayout(in canvas: CGSize) -> Layout {
         let bounds = boundsSize
-        let available = CGSize(width: max(1, canvas.width - edgeInset * 2),
-                               height: max(1, canvas.height - barHeight - edgeInset * 2))
+        let insets = ScreenInsets.current(for: ImmersiveWindowController.shared.window)
+        let available = CGSize(width: max(1, canvas.width - insets.leading - insets.trailing - edgeInset * 2),
+                               height: max(1, canvas.height - insets.top - insets.bottom - barHeight - edgeInset * 2))
         let scale = min(available.width / bounds.width, available.height / bounds.height)
         let boundsRect = CGRect(
-            x: (canvas.width - bounds.width * scale) / 2,
-            y: (canvas.height - barHeight - bounds.height * scale) / 2,
+            x: insets.leading + edgeInset + (available.width - bounds.width * scale) / 2,
+            y: insets.top + edgeInset + (available.height - bounds.height * scale) / 2,
             width: bounds.width * scale,
             height: bounds.height * scale)
         let cropRect = CGRect(x: boundsRect.minX + crop.minX * scale,
@@ -374,6 +377,12 @@ struct CropEditorView: View {
 
             Button { rotate(clockwise: true) } label: { Image(systemName: "rotate.right") }
                 .help("Rotate 90° right (⌘→)")
+
+            Button { flipHorizontal() } label: {
+                Image(systemName: "flip.horizontal")
+                    .foregroundColor(transform.flipH ? .accentColor : .white)
+            }
+            .help("Flip horizontal (H)")
 
             Divider().frame(height: 22)
 
@@ -481,7 +490,7 @@ struct CropEditorView: View {
         }
 
         guard candidate.width >= minCropSize, candidate.height >= minCropSize else { return }
-        guard CropGeometry.isContained(candidate, bounds: bounds, image: unitSize, radians: radians) else { return }
+        guard CropGeometry.isContained(candidate, bounds: bounds, image: unitSize, radians: radians, flipH: transform.flipH) else { return }
         crop = candidate
     }
 
@@ -537,9 +546,16 @@ struct CropEditorView: View {
         refitCrop()
     }
 
+    private func flipHorizontal() {
+        let bounds = boundsSize
+        transform.flipH.toggle()
+        crop = CGRect(x: bounds.width - crop.maxX, y: crop.minY, width: crop.width, height: crop.height)
+        refitCrop()
+    }
+
     private func refitCrop() {
         let bounds = boundsSize
-        crop = CropGeometry.shrinkToFit(crop, bounds: bounds, image: unitSize, radians: transform.radians)
+        crop = CropGeometry.shrinkToFit(crop, bounds: bounds, image: unitSize, radians: transform.radians, flipH: transform.flipH)
     }
 
     private func applyAspectPreset(_ option: CropAspect) {
@@ -553,12 +569,13 @@ struct CropEditorView: View {
             width = height * ratio
         }
         let seed = CGRect(x: crop.midX - width / 2, y: crop.midY - height / 2, width: width, height: height)
-        crop = CropGeometry.shrinkToFit(seed, bounds: bounds, image: unitSize, radians: transform.radians)
+        crop = CropGeometry.shrinkToFit(seed, bounds: bounds, image: unitSize, radians: transform.radians, flipH: transform.flipH)
     }
 
     private func resetAll() {
         transform.quarterTurns = 0
         transform.fineAngle = 0
+        transform.flipH = false
         aspect = .free
         crop = CGRect(origin: .zero, size: unitSize)
     }
@@ -587,6 +604,11 @@ struct CropEditorView: View {
                 return nil
             default:
                 break
+            }
+
+            if event.charactersIgnoringModifiers?.lowercased() == "h" {
+                flipHorizontal()
+                return nil
             }
 
             guard !command else { return event }
