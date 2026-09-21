@@ -17,20 +17,25 @@ struct TabBarView: View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(tabs) { tab in
+                    ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
                         TabChipView(
                             tab: tab,
                             isActive: tab.id == activeTabID,
                             isMarkedForSplit: selectedTabIDs.contains(tab.id),
                             canClose: tabs.count > 1,
                             canSplitSelected: selectedTabIDs.count == 2 && selectedTabIDs.contains(tab.id),
+                            canMoveLeft: index > 0,
+                            canMoveRight: index < tabs.count - 1,
                             onSelect: { selectTab(tab) },
                             onToggleMarkForSplit: { toggleMarkForSplit(tab) },
+                            onMoveLeft: { moveTab(tab, by: -1) },
+                            onMoveRight: { moveTab(tab, by: 1) },
                             onClose: { closeTab(tab) },
                             onSplitSelected: splitSelectedTabs
                         )
                     }
                 }
+                .animation(.easeInOut(duration: 0.2), value: tabs.map(\.id))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
             }
@@ -121,6 +126,15 @@ struct TabBarView: View {
         activeTabID = tabs[newIndex].id
     }
 
+    private func moveTab(_ tab: WorkspaceTab, by offset: Int) {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        let targetIndex = index + offset
+        guard targetIndex >= 0 && targetIndex < tabs.count else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            tabs.swapAt(index, targetIndex)
+        }
+    }
+
     /// Crea un tab NUEVO en split view con las carpetas de los 2 tabs marcados:
     /// el que aparece primero en la barra va al panel izquierdo (principal) y el
     /// segundo al panel derecho. Los tabs originales quedan intactos.
@@ -158,8 +172,12 @@ private struct TabChipView: View {
     let isMarkedForSplit: Bool
     let canClose: Bool
     let canSplitSelected: Bool
+    let canMoveLeft: Bool
+    let canMoveRight: Bool
     let onSelect: () -> Void
     let onToggleMarkForSplit: () -> Void
+    let onMoveLeft: () -> Void
+    let onMoveRight: () -> Void
     let onClose: () -> Void
     let onSplitSelected: () -> Void
 
@@ -212,6 +230,18 @@ private struct TabChipView: View {
             if canSplitSelected {
                 Divider()
                 Button("Split Selected") { onSplitSelected() }
+            }
+            if canMoveLeft || canMoveRight {
+                Divider()
+                Button(action: onMoveLeft) {
+                    Label("Mover pestaña a la izquierda", systemImage: "arrow.left")
+                }
+                .disabled(!canMoveLeft)
+
+                Button(action: onMoveRight) {
+                    Label("Mover pestaña a la derecha", systemImage: "arrow.right")
+                }
+                .disabled(!canMoveRight)
             }
             if canClose {
                 Divider()

@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import Combine
 
 /// Estado de un tab: una copia independiente del par de paneles (izquierdo/derecho)
 /// que antes vivía directamente en ContentView. Cada tab tiene sus propias
@@ -18,13 +19,38 @@ final class WorkspaceTab: Identifiable, ObservableObject {
     @Published var activePane: ActivePane = .left
     let session = BrowserSession()
     let sessionRight = BrowserSession()
+    var restoredTitle: String?
+
+    private var cancellables = Set<AnyCancellable>()
 
     init(id: UUID = UUID()) {
         self.id = id
+        setupObservers()
+    }
+
+    private func setupObservers() {
+        session.$currentFolderURL
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        sessionRight.$currentFolderURL
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     var title: String {
-        session.currentFolderURL?.lastPathComponent ?? "New Tab"
+        let url = session.currentFolderURL ?? sidebarSelection
+        if let name = url?.lastPathComponent, !name.isEmpty {
+            return name
+        }
+        if let saved = restoredTitle, !saved.isEmpty {
+            return saved
+        }
+        return "New Tab"
     }
 
     // MARK: - Persistencia
@@ -37,6 +63,7 @@ final class WorkspaceTab: Identifiable, ObservableObject {
         let sidebarSelectionBookmark: Data?
         let sidebarSelectionRightBookmark: Data?
         let isSplitViewEnabled: Bool
+        var title: String? = nil
     }
 
     func makeSnapshot() -> Snapshot {
@@ -44,7 +71,8 @@ final class WorkspaceTab: Identifiable, ObservableObject {
             id: id,
             sidebarSelectionBookmark: Self.secureBookmark(for: session.currentFolderURL ?? sidebarSelection),
             sidebarSelectionRightBookmark: Self.secureBookmark(for: sessionRight.currentFolderURL ?? sidebarSelectionRight),
-            isSplitViewEnabled: isSplitViewEnabled
+            isSplitViewEnabled: isSplitViewEnabled,
+            title: title
         )
     }
 
@@ -60,22 +88,38 @@ final class WorkspaceTab: Identifiable, ObservableObject {
         self.sidebarSelection = url
         self.sidebarSelectionRight = Self.resolveSecureBookmark(snapshot.sidebarSelectionRightBookmark)
         self.isSplitViewEnabled = snapshot.isSplitViewEnabled && self.sidebarSelectionRight != nil
+        self.restoredTitle = snapshot.title
     }
 
     private static func secureBookmark(for url: URL?) -> Data? {
         guard let url else { return nil }
-        return try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        let isAccessed = url.startAccessingSecurityScopedResource()
+        defer { if isAccessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            return try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        } catch {
+            return try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
     }
 
     private static func resolveSecureBookmark(_ data: Data?) -> URL? {
         guard let data else { return nil }
         var isStale = false
-        guard let url = try? URL(resolvingBookmarkData: data,
-                                 options: [.withSecurityScope, .withoutUI, .withoutMounting],
-                                 relativeTo: nil,
-                                 bookmarkDataIsStale: &isStale),
-              FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
+        if let url = try? URL(resolvingBookmarkData: data,
+                              options: [.withSecurityScope, .withoutUI, .withoutMounting],
+                              relativeTo: nil,
+                              bookmarkDataIsStale: &isStale),
+           FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        if let url = try? URL(resolvingBookmarkData: data,
+                              options: [.withoutUI, .withoutMounting],
+                              relativeTo: nil,
+                              bookmarkDataIsStale: &isStale),
+           FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        return nil
     }
 }
 

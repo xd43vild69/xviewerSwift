@@ -601,6 +601,7 @@ struct FullScreenImageView: View {
     @State private var backgroundColorIndex: Int = 0
     @State private var isCropping: Bool = false
     @State private var navigationKeyMonitor: Any? = nil
+    @State private var showMetadataOverlay: Bool = false
 
     private let backgroundColors: [Color] = [
         Color.black,           // 100% black
@@ -763,7 +764,21 @@ struct FullScreenImageView: View {
             
             if showUI {
                 VStack {
-                    HStack {
+                    HStack(alignment: .top) {
+                        if showMetadataOverlay {
+                            ClownsharkSamplerHUDView(url: url, onClose: {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    showMetadataOverlay = false
+                                }
+                            })
+                            .padding(.leading, 12)
+                            .padding(.top, 12)
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.95, anchor: .topLeading)),
+                                removal: .opacity
+                            ))
+                        }
+                        
                         Spacer()
                         Button(action: { 
                             if zoomState.rotationAngle != 0.0 {
@@ -832,6 +847,10 @@ struct FullScreenImageView: View {
                 
             Button(action: { isInverted.toggle() }) { Text("") }
                 .keyboardShortcut("i", modifiers: [.command])
+                .opacity(0)
+
+            Button(action: { toggleMetadataOverlay() }) { Text("") }
+                .keyboardShortcut("i", modifiers: [.option])
                 .opacity(0)
                 
             Button(action: { isFlippedHorizontal.toggle() }) { Text("") }
@@ -944,9 +963,24 @@ struct FullScreenImageView: View {
                     self.onClose()
                     return nil
                 }
+            } else if isOption && !isCommand && !isControl {
+                // Atajo Option + I: alternar metadatos de ClownsharKSampler
+                if event.keyCode == 34 || event.charactersIgnoringModifiers?.lowercased() == "i" {
+                    self.toggleMetadataOverlay()
+                    return nil
+                }
             }
 
             return event
+        }
+    }
+
+    private func toggleMetadataOverlay() {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            showMetadataOverlay.toggle()
+            if showMetadataOverlay {
+                showUI = true
+            }
         }
     }
 
@@ -2903,7 +2937,8 @@ struct WorkspaceView: View {
                 // (p.ej. restaurada desde la sesión anterior o abierta desde Finder).
                 if session.currentFolderURL == nil && sidebarSelection == nil {
                     sidebarSelection = session.restoreBookmark() ?? FileManager.default.homeDirectoryForCurrentUser
-                } else if session.currentFolderURL == nil, let url = sidebarSelection {
+                }
+                if session.currentFolderURL == nil, let url = sidebarSelection {
                     // onChange no dispara con el valor inicial: cargar explícitamente
                     // la carpeta de un tab restaurado la primera vez que se monta.
                     session.loadFolder(url: url, sidebarManager: sidebarManager)
@@ -3045,7 +3080,7 @@ struct ContentView: View {
             }
             saveSession()
         }
-        .onChange(of: tabs.count) { _, _ in
+        .onChange(of: tabs.map(\.id)) { _, _ in
             saveSession()
         }
         .onOpenURL { url in
