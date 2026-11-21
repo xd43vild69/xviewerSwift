@@ -1072,7 +1072,7 @@ struct FullScreenImageView: View {
         
         // Check for associated RAW file
         var rawSourceURL: URL? = nil
-        let possibleRawExtensions = ["cr2", "CR2", "raw", "RAW", "nef", "NEF", "arw", "ARW"]
+        let possibleRawExtensions = ["cr2", "CR2", "raf", "RAF", "raw", "RAW", "nef", "NEF", "arw", "ARW"]
         for rawExt in possibleRawExtensions {
             let tempRawURL = url.deletingPathExtension().appendingPathExtension(rawExt)
             if fm.fileExists(atPath: tempRawURL.path) {
@@ -1424,6 +1424,8 @@ struct GridItemCell: View {
     let newFolderWithSelectionAction: () -> Void
     let openWithKritaAction: (URL) -> Void
     let openWithLightroomAction: (URL) -> Void
+    let openWithPhotoshopAction: (URL) -> Void
+    let findInFinderAction: (URL) -> Void
     let renameItemAction: (URL) -> Void
     let showPropertiesAction: (URL) -> Void
     let isBookmarked: Bool
@@ -1546,6 +1548,9 @@ struct GridItemCell: View {
                 Button { openWithLightroomAction(item.url) } label: {
                     Label("Open with Lightroom", systemImage: "camera.aperture")
                 }
+                Button { openWithPhotoshopAction(item.url) } label: {
+                    Label("Open with Photoshop", systemImage: "wand.and.stars")
+                }
             }
             if canCompare {
                 Divider()
@@ -1554,6 +1559,9 @@ struct GridItemCell: View {
                 }
             }
             Divider()
+            Button { findInFinderAction(item.url) } label: {
+                Label("Find in Finder", systemImage: "magnifyingglass")
+            }
             Button { renameItemAction(item.url) } label: {
                 Label(selectedItemURLs.count > 1 && selectedItemURLs.contains(item.url) ? "Rename \(selectedItemURLs.count) Items..." : "Rename...", systemImage: "pencil.line")
             }
@@ -1685,6 +1693,18 @@ class ContextMenuHandler: NSObject {
         DispatchQueue.main.async {
             guard let url = self.session?.activeItemURL else { return }
             self.session?.openWithLightroom(url)
+        }
+    }
+    @objc func openWithPhotoshop() {
+        DispatchQueue.main.async {
+            guard let url = self.session?.activeItemURL else { return }
+            self.session?.openWithPhotoshop(url)
+        }
+    }
+    @objc func findInFinder() {
+        DispatchQueue.main.async {
+            guard let url = self.session?.activeItemURL else { return }
+            self.session?.findInFinder(url)
         }
     }
     @objc func compare() {
@@ -2166,10 +2186,12 @@ struct WorkspaceView: View {
                 menu.addItem(NSMenuItem.separator())
                 menu.addItem(withTitle: "Open with Krita", action: #selector(ContextMenuHandler.openWithKrita), keyEquivalent: "").target = handler
                 menu.addItem(withTitle: "Open with Lightroom", action: #selector(ContextMenuHandler.openWithLightroom), keyEquivalent: "").target = handler
+                menu.addItem(withTitle: "Open with Photoshop", action: #selector(ContextMenuHandler.openWithPhotoshop), keyEquivalent: "").target = handler
             }
         }
 
         menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "Find in Finder", action: #selector(ContextMenuHandler.findInFinder), keyEquivalent: "").target = handler
         menu.addItem(withTitle: "Rename", action: #selector(ContextMenuHandler.renameSelected), keyEquivalent: "").target = handler
         menu.addItem(withTitle: "Delete", action: #selector(ContextMenuHandler.deleteSelected), keyEquivalent: "").target = handler
 

@@ -55,6 +55,12 @@ struct PaneBrowserView: View {
                                 openWithLightroomAction: { url in
                                     session.openWithLightroom(url)
                                 },
+                                openWithPhotoshopAction: { url in
+                                    session.openWithPhotoshop(url)
+                                },
+                                findInFinderAction: { url in
+                                    session.findInFinder(url)
+                                },
                                 renameItemAction: { url in
                                     if session.selectedItemURLs.count > 1 && session.selectedItemURLs.contains(url) {
                                         session.promptBulkRename()

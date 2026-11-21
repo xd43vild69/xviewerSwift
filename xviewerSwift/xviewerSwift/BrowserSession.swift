@@ -374,10 +374,11 @@ class BrowserSession: ObservableObject {
                         if isJpeg {
                             do {
                                 if move {
+                                    let companionSource = self.findCompanionCR2(for: sourceURL)
                                     _ = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: targetFolder, isCopy: false)
                                     successfullyProcessed.append(sourceURL)
                                     processedSet.insert(sourceURL)
-                                    if let cr2 = self.findCompanionCR2(for: sourceURL) {
+                                    if let cr2 = companionSource {
                                         processedSet.insert(cr2)
                                     }
                                 } else {
@@ -687,9 +688,10 @@ class BrowserSession: ObservableObject {
                         let isJpeg = ext == "jpg" || ext == "jpeg"
 
                         if isJpeg {
+                            let companionSource = self.findCompanionCR2(for: tURL)
                             _ = try self.moveOrCopyImagePair(jpegURL: tURL, to: destinationURL, isCopy: false)
                             movedURLs.insert(tURL)
-                            if let cr2 = self.findCompanionCR2(for: tURL) {
+                            if let cr2 = companionSource {
                                 movedURLs.insert(cr2)
                             }
                         } else {
@@ -758,13 +760,17 @@ class BrowserSession: ObservableObject {
         }
     }
 
+    static let supportedRawExtensions = ["cr2", "CR2", "raf", "RAF"]
+
     private func findCompanionCR2(for jpegURL: URL) -> URL? {
         let baseName = jpegURL.deletingPathExtension().lastPathComponent
         let directory = jpegURL.deletingLastPathComponent()
-        let cr2URL = directory.appendingPathComponent("\(baseName).cr2")
 
-        if FileManager.default.fileExists(atPath: cr2URL.path) {
-            return cr2URL
+        for rawExt in Self.supportedRawExtensions {
+            let rawURL = directory.appendingPathComponent("\(baseName).\(rawExt)")
+            if FileManager.default.fileExists(atPath: rawURL.path) {
+                return rawURL
+            }
         }
         return nil
     }
@@ -811,8 +817,8 @@ class BrowserSession: ObservableObject {
         let finalJpegURL = destinationDir.appendingPathComponent(
             jpegExt.isEmpty ? nextName : "\(nextName).\(jpegExt)"
         )
-        let finalCR2URL = companion.map { _ in
-            destinationDir.appendingPathComponent("\(nextName).cr2")
+        let finalCR2URL = companion.map { rawURL in
+            destinationDir.appendingPathComponent("\(nextName).\(rawURL.pathExtension)")
         }
 
         if fm.fileExists(atPath: finalJpegURL.path) {
@@ -822,7 +828,7 @@ class BrowserSession: ObservableObject {
 
         if let finalCR2 = finalCR2URL, fm.fileExists(atPath: finalCR2.path) {
             throw NSError(domain: "BrowserSession", code: -1,
-                         userInfo: [NSLocalizedDescriptionKey: "CR2 file already exists at destination"])
+                         userInfo: [NSLocalizedDescriptionKey: "RAW file already exists at destination"])
         }
 
         do {
@@ -885,13 +891,14 @@ class BrowserSession: ObservableObject {
 
                     if isJpeg {
                         do {
+                            let companionSource = self.findCompanionCR2(for: sourceURL)
                             let (destJpeg, destCR2) = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: destinationDir, isCopy: isCopy)
                             if isCopy {
                                 copiedDestinations.append(destJpeg)
                                 if let destCR2 { copiedDestinations.append(destCR2) }
                             } else {
                                 successfullyMoved.insert(sourceURL)
-                                if let cr2Source = self.findCompanionCR2(for: sourceURL) {
+                                if let cr2Source = companionSource {
                                     successfullyMoved.insert(cr2Source)
                                 }
                             }
@@ -1153,25 +1160,57 @@ class BrowserSession: ObservableObject {
     }
     
     func openWithKrita(_ url: URL) {
+        openItems(
+            url,
+            withBundleIdentifier: "org.kde.krita",
+            fallbackURL: URL(fileURLWithPath: "/Applications/Krita.app"),
+            appName: "Krita"
+        )
+    }
+
+    func openWithPhotoshop(_ url: URL) {
+        openItems(
+            url,
+            withBundleIdentifier: "com.adobe.Photoshop",
+            fallbackURL: URL(fileURLWithPath: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app"),
+            appName: "Photoshop"
+        )
+    }
+
+    func findInFinder(_ url: URL) {
         var targets = self.selectedItemURLs
         if !targets.contains(url) {
             targets.insert(url)
         }
-        
+
+        let accessed = targets.map { ($0, $0.startAccessingSecurityScopedResource()) }
+        defer {
+            for (target, isAccessed) in accessed where isAccessed {
+                target.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        NSWorkspace.shared.activateFileViewerSelecting(Array(targets))
+    }
+
+    private func openItems(_ url: URL, withBundleIdentifier bundleID: String, fallbackURL: URL, appName: String) {
+        var targets = self.selectedItemURLs
+        if !targets.contains(url) {
+            targets.insert(url)
+        }
+
         for target in targets {
             _ = target.startAccessingSecurityScopedResource()
         }
-        
-        let kritaURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.kde.krita") 
-                       ?? URL(fileURLWithPath: "/Applications/Krita.app")
-                       
+
+        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) ?? fallbackURL
         let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open(Array(targets), withApplicationAt: kritaURL, configuration: config) { _, error in
+        NSWorkspace.shared.open(Array(targets), withApplicationAt: appURL, configuration: config) { _, error in
             for target in targets {
                 target.stopAccessingSecurityScopedResource()
             }
             if let error = error {
-                print("Error opening with Krita: \(error)")
+                print("Error opening with \(appName): \(error)")
             }
         }
     }
@@ -1189,24 +1228,16 @@ class BrowserSession: ObservableObject {
             return
         }
         
-        let cr2URL = url.deletingPathExtension().appendingPathExtension("cr2")
-        var isStale = false
-        // Need to check if cr2 exists in the actual filesystem
         let fileManager = FileManager.default
-        var cr2Exists = false
         
         let isAccessed = url.startAccessingSecurityScopedResource()
         defer { if isAccessed { url.stopAccessingSecurityScopedResource() } }
         
-        if fileManager.fileExists(atPath: cr2URL.path) {
-            cr2Exists = true
-        }
-        
-        guard cr2Exists else {
+        guard let rawURL = findCompanionCR2(for: url) else {
             DispatchQueue.main.async {
                 let alert = NSAlert()
                 alert.messageText = "RAW File Not Found"
-                alert.informativeText = "Could not find a corresponding .cr2 file for \(url.lastPathComponent)."
+                alert.informativeText = "Could not find a corresponding RAW (.cr2 / .raf) file for \(url.lastPathComponent)."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
@@ -1229,18 +1260,29 @@ class BrowserSession: ObservableObject {
             }
             
             let uniqueString = UUID().uuidString.prefix(6)
-            let uniqueName = "\(cr2URL.deletingPathExtension().lastPathComponent)_\(uniqueString).cr2"
-            let destURL = tempDirURL.appendingPathComponent(uniqueName)
-            try fileManager.copyItem(at: cr2URL, to: destURL)
-            
+            let baseName = rawURL.deletingPathExtension().lastPathComponent
+            let rawExt = rawURL.pathExtension
+            let uniqueBaseName = "\(baseName)_\(uniqueString)"
+
+            let destRawURL = tempDirURL.appendingPathComponent("\(uniqueBaseName).\(rawExt)")
+            try fileManager.copyItem(at: rawURL, to: destRawURL)
+
             let now = Date()
-            try fileManager.setAttributes([.creationDate: now, .modificationDate: now], ofItemAtPath: destURL.path)
+            try fileManager.setAttributes([.creationDate: now, .modificationDate: now], ofItemAtPath: destRawURL.path)
+
+            if url.standardizedFileURL != rawURL.standardizedFileURL && fileManager.fileExists(atPath: url.path) {
+                let jpegExt = url.pathExtension
+                let destJpegName = jpegExt.isEmpty ? uniqueBaseName : "\(uniqueBaseName).\(jpegExt)"
+                let destJpegURL = tempDirURL.appendingPathComponent(destJpegName)
+                try fileManager.copyItem(at: url, to: destJpegURL)
+                try fileManager.setAttributes([.creationDate: now, .modificationDate: now], ofItemAtPath: destJpegURL.path)
+            }
             
             let lightroomURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.adobe.LightroomClassicCC7") 
                            ?? URL(fileURLWithPath: "/Applications/Adobe Lightroom Classic/Adobe Lightroom Classic.app")
             
             let config = NSWorkspace.OpenConfiguration()
-            NSWorkspace.shared.open([destURL], withApplicationAt: lightroomURL, configuration: config) { _, error in
+            NSWorkspace.shared.open([destRawURL], withApplicationAt: lightroomURL, configuration: config) { _, error in
                 if let error = error {
                     print("Error opening with Lightroom: \(error)")
                 }
@@ -2125,9 +2167,10 @@ class BrowserSession: ObservableObject {
 
                         if isJpeg {
                             do {
+                                let companionSource = self.findCompanionCR2(for: sourceURL)
                                 _ = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: partFolderURL, isCopy: false)
                                 successfullyMoved.insert(sourceURL)
-                                if let cr2Source = self.findCompanionCR2(for: sourceURL) {
+                                if let cr2Source = companionSource {
                                     successfullyMoved.insert(cr2Source)
                                 }
                             } catch {
@@ -2249,20 +2292,25 @@ class BrowserSession: ObservableObject {
                     // Move ALL files back to their original locations
                     for source in sources {
                         let movedFileURL = destination.appendingPathComponent(source.lastPathComponent)
-                        try fm.moveItem(at: movedFileURL, to: source)
+                        if fm.fileExists(atPath: movedFileURL.path) {
+                            try fm.moveItem(at: movedFileURL, to: source)
+                        }
 
-                        // If this is a JPEG, check for associated CR2 and move it back too
+                        // If this is a JPEG, check for associated RAW and move it back too
                         let ext = source.pathExtension.lowercased()
                         if ext == "jpg" || ext == "jpeg" {
                             let baseName = source.deletingPathExtension().lastPathComponent
-                            let cr2SourceURL = source.deletingLastPathComponent().appendingPathComponent("\(baseName).cr2")
-                            let cr2MovedURL = destination.appendingPathComponent("\(baseName).cr2")
+                            for rawExt in Self.supportedRawExtensions {
+                                let rawSourceURL = source.deletingLastPathComponent().appendingPathComponent("\(baseName).\(rawExt)")
+                                let rawMovedURL = destination.appendingPathComponent("\(baseName).\(rawExt)")
 
-                            if fm.fileExists(atPath: cr2MovedURL.path) {
-                                do {
-                                    try fm.moveItem(at: cr2MovedURL, to: cr2SourceURL)
-                                } catch {
-                                    print("Warning: Could not undo CR2 file move: \(error)")
+                                if fm.fileExists(atPath: rawMovedURL.path) {
+                                    do {
+                                        try fm.moveItem(at: rawMovedURL, to: rawSourceURL)
+                                    } catch {
+                                        print("Warning: Could not undo RAW file move: \(error)")
+                                    }
+                                    break
                                 }
                             }
                         }
@@ -2288,19 +2336,24 @@ class BrowserSession: ObservableObject {
                     let fm = FileManager.default
                     // Delete ALL copied files
                     for destination in destinations {
-                        try fm.removeItem(at: destination)
+                        if fm.fileExists(atPath: destination.path) {
+                            try fm.removeItem(at: destination)
+                        }
 
-                        // If this is a JPEG, check for associated CR2 and delete it too
+                        // If this is a JPEG, check for associated RAW and delete it too
                         let ext = destination.pathExtension.lowercased()
                         if ext == "jpg" || ext == "jpeg" {
                             let baseName = destination.deletingPathExtension().lastPathComponent
-                            let cr2URL = destination.deletingLastPathComponent().appendingPathComponent("\(baseName).cr2")
+                            for rawExt in Self.supportedRawExtensions {
+                                let rawURL = destination.deletingLastPathComponent().appendingPathComponent("\(baseName).\(rawExt)")
 
-                            if fm.fileExists(atPath: cr2URL.path) {
-                                do {
-                                    try fm.removeItem(at: cr2URL)
-                                } catch {
-                                    print("Warning: Could not undo CR2 file deletion: \(error)")
+                                if fm.fileExists(atPath: rawURL.path) {
+                                    do {
+                                        try fm.removeItem(at: rawURL)
+                                    } catch {
+                                        print("Warning: Could not undo RAW file deletion: \(error)")
+                                    }
+                                    break
                                 }
                             }
                         }
@@ -2324,19 +2377,22 @@ class BrowserSession: ObservableObject {
                     let oldURL = parent.appendingPathComponent(oldName)
                     try fm.moveItem(at: source, to: oldURL)
 
-                    // If this is a JPEG, check for associated CR2 and rename it back too
+                    // If this is a JPEG, check for associated RAW and rename it back too
                     let ext = oldName.components(separatedBy: ".").last?.lowercased() ?? ""
                     if ext == "jpg" || ext == "jpeg" {
                         let oldBaseName = (oldName as NSString).deletingPathExtension
                         let newBaseName = source.deletingPathExtension().lastPathComponent
-                        let cr2CurrentURL = parent.appendingPathComponent("\(newBaseName).cr2")
-                        let cr2OldURL = parent.appendingPathComponent("\(oldBaseName).cr2")
+                        for rawExt in Self.supportedRawExtensions {
+                            let rawCurrentURL = parent.appendingPathComponent("\(newBaseName).\(rawExt)")
+                            let rawOldURL = parent.appendingPathComponent("\(oldBaseName).\(rawExt)")
 
-                        if fm.fileExists(atPath: cr2CurrentURL.path) {
-                            do {
-                                try fm.moveItem(at: cr2CurrentURL, to: cr2OldURL)
-                            } catch {
-                                print("Warning: Could not undo CR2 file rename: \(error)")
+                            if fm.fileExists(atPath: rawCurrentURL.path) {
+                                do {
+                                    try fm.moveItem(at: rawCurrentURL, to: rawOldURL)
+                                } catch {
+                                    print("Warning: Could not undo RAW file rename: \(error)")
+                                }
+                                break
                             }
                         }
                     }
