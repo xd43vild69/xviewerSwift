@@ -587,6 +587,8 @@ struct FullScreenImageView: View {
     let navigateImage: (Int) -> Void
     /// Se llama tras sobrescribir el archivo con un recorte: (archivo editado, backup del original).
     var onImageEdited: ((URL, URL) -> Void)? = nil
+    var onCopyToOtherPane: ((URL, @escaping (String) -> Void) -> Void)? = nil
+    var session: BrowserSession? = nil
 
     @State private var nsImage: NSImage?
     @State private var gifFrames: [GIFFrame]?
@@ -893,6 +895,44 @@ struct FullScreenImageView: View {
                 .padding(.trailing, screenInsets.trailing)
             }
         }
+        .contextMenu {
+            if let session = session {
+                Button {
+                    onClose()
+                    session.moveItem(url)
+                } label: {
+                    Label("Move To...", systemImage: "folder")
+                }
+                Divider()
+                Button { session.openWithKrita(url) } label: {
+                    Label("Open with Krita", systemImage: "paintpalette")
+                }
+                Button { session.openWithLightroom(url) } label: {
+                    Label("Open with Lightroom", systemImage: "camera.aperture")
+                }
+                Button { session.openWithPhotoshop(url) } label: {
+                    Label("Open with Photoshop", systemImage: "wand.and.stars")
+                }
+                Divider()
+                Button { session.findInFinder(url) } label: {
+                    Label("Find in Finder", systemImage: "magnifyingglass")
+                }
+                Button {
+                    onClose()
+                    session.promptSingleRename(for: url)
+                } label: {
+                    Label("Rename...", systemImage: "pencil.line")
+                }
+                Divider()
+                Button {
+                    onClose()
+                    session.propertiesURL = url
+                    session.isShowingProperties = true
+                } label: {
+                    Label("Properties", systemImage: "info.circle")
+                }
+            }
+        }
     }
 
     // MARK: - Modo recorte
@@ -955,6 +995,14 @@ struct FullScreenImageView: View {
                 case 49: // Barra espaciadora
                     self.onClose()
                     return nil
+                case 122: // F1 - Copiar al otro panel en Split View
+                    if let onCopyToOtherPane = self.onCopyToOtherPane {
+                        let targetURL = self.session?.fullScreenImageURL ?? self.url
+                        onCopyToOtherPane(targetURL) { message in
+                            self.showNotification(message)
+                        }
+                        return nil
+                    }
                 default:
                     break
                 }
@@ -1856,6 +1904,27 @@ struct WorkspaceView: View {
 
     
     
+    private func copyURLToOtherPane(_ imageURL: URL, from sourceSession: BrowserSession, to destSession: BrowserSession, notify: @escaping (String) -> Void) {
+        guard isSplitViewEnabled else {
+            notify("⚠️ Split View no está activo")
+            return
+        }
+        guard let sourceFolder = sourceSession.currentFolderURL,
+              let destFolder = destSession.currentFolderURL else {
+            notify("⚠️ Selecciona una carpeta en el otro panel")
+            return
+        }
+        if sourceFolder == destFolder {
+            notify("⚠️ Origen y destino son la misma carpeta")
+            return
+        }
+        let manager = self.sidebarManager
+        sourceSession.moveFiles(urls: [imageURL], to: destFolder, isCopy: true) {
+            destSession.reloadCurrentFolder(sidebarManager: manager)
+            notify("✅ Copiado a \(destFolder.lastPathComponent)")
+        }
+    }
+
     private func moveSelectionToOtherPane(direction: ActivePane, isCopy: Bool = false) {
         guard isSplitViewEnabled else { return }
 
@@ -1885,7 +1954,7 @@ struct WorkspaceView: View {
         let manager = self.sidebarManager
         sourceSession.moveFiles(urls: urlsToMove, to: destFolder, isCopy: isCopy) {
             // Recargar destino ahora que los archivos ya fueron movidos
-            destSession.loadFolder(url: destFolder, sidebarManager: manager)
+            destSession.reloadCurrentFolder(sidebarManager: manager)
             // Reafirmar el foco en el panel de origen
             currentTab.activePane = originPane
             if let activeURL = sourceSession.activeItemURL {
@@ -2029,8 +2098,19 @@ struct WorkspaceView: View {
                             activePane = (activePane == .left) ? .right : .left
                         }
                         return nil // consume event
+                    case 122: // F1 key
+                        if isSplitViewEnabled {
+                            let targetPane: ActivePane = (activePane == .left) ? .right : .left
+                            moveSelectionToOtherPane(direction: targetPane, isCopy: true)
+                        }
+                        return nil // consume event
                     case 120: // F2 key
-                        activeSession().renameSelected()
+                        if isSplitViewEnabled {
+                            let targetPane: ActivePane = (activePane == .left) ? .right : .left
+                            moveSelectionToOtherPane(direction: targetPane, isCopy: false)
+                        } else {
+                            activeSession().renameSelected()
+                        }
                         return nil // consume event
                     case 99: // F3 key
                         let activeSess = activeSession()
@@ -2697,7 +2777,11 @@ struct WorkspaceView: View {
                                             navigateImage: { session.navigateFullScreen(direction: $0) },
                                             onImageEdited: { edited, backup in
                                                 session.recordImageEdit(target: edited, backup: backup)
-                                            })
+                                            },
+                                            onCopyToOtherPane: { imageURL, notify in
+                                                copyURLToOtherPane(imageURL, from: session, to: sessionRight, notify: notify)
+                                            },
+                                            session: session)
                     }
                 } else { ImmersiveWindowController.shared.hide() }
             }
@@ -2716,7 +2800,11 @@ struct WorkspaceView: View {
                                             navigateImage: { sessionRight.navigateFullScreen(direction: $0) },
                                             onImageEdited: { edited, backup in
                                                 sessionRight.recordImageEdit(target: edited, backup: backup)
-                                            })
+                                            },
+                                            onCopyToOtherPane: { imageURL, notify in
+                                                copyURLToOtherPane(imageURL, from: sessionRight, to: session, notify: notify)
+                                            },
+                                            session: sessionRight)
                     }
                 } else if session.fullScreenImageURL == nil { ImmersiveWindowController.shared.hide() }
             }
@@ -3202,7 +3290,8 @@ struct ContentView: View {
                     navigateImage: { tab.session.navigateFullScreen(direction: $0) },
                     onImageEdited: { edited, backup in
                         tab.session.recordImageEdit(target: edited, backup: backup)
-                    }
+                    },
+                    session: tab.session
                 )
             }
         }

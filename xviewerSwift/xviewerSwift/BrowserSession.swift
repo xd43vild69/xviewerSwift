@@ -530,23 +530,21 @@ class BrowserSession: ObservableObject {
         }
     }
     
-    private func computeNextFocus(for itemURL: URL, excluding targets: Set<URL>) -> URL? {
+    private func computeNextFocus(for itemURL: URL, excluding targets: Set<URL>, preferPrevious: Bool = false) -> URL? {
         let allItems = self.folderContents.filter { !$0.isDirectory }
         let targetPaths = Set(targets.map { $0.standardizedFileURL.path })
 
         let itemPath = itemURL.standardizedFileURL.path
         if let index = allItems.firstIndex(where: { $0.url.standardizedFileURL.path == itemPath }) {
-            // 1. Intentar seleccionar la siguiente imagen (hacia adelante)
-            for i in stride(from: index + 1, to: allItems.count, by: 1) {
-                if !targetPaths.contains(allItems[i].url.standardizedFileURL.path) {
-                    return allItems[i].url
-                }
-            }
+            let searchRanges = preferPrevious
+                ? [stride(from: index - 1, through: 0, by: -1), stride(from: index + 1, through: allItems.count - 1, by: 1)]
+                : [stride(from: index + 1, through: allItems.count - 1, by: 1), stride(from: index - 1, through: 0, by: -1)]
 
-            // 2. Si no hay siguiente (estaba en la última imagen), seleccionar la anterior (hacia atrás)
-            for i in stride(from: index - 1, through: 0, by: -1) {
-                if !targetPaths.contains(allItems[i].url.standardizedFileURL.path) {
-                    return allItems[i].url
+            for range in searchRanges {
+                for i in range {
+                    if !targetPaths.contains(allItems[i].url.standardizedFileURL.path) {
+                        return allItems[i].url
+                    }
                 }
             }
         }
@@ -862,7 +860,7 @@ class BrowserSession: ObservableObject {
 
         // Pre-computar el siguiente foco en el hilo principal antes del movimiento asíncrono
         let currentFocusURL = self.activeItemURL ?? self.selectedItemURLs.first ?? self.folderContents.first?.url ?? URL(fileURLWithPath: "/")
-        let precomputedNextFocus = !isCopy ? computeNextFocus(for: currentFocusURL, excluding: Set(urls)) : nil
+        let precomputedNextFocus = !isCopy ? computeNextFocus(for: currentFocusURL, excluding: Set(urls), preferPrevious: true) : nil
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -967,7 +965,7 @@ class BrowserSession: ObservableObject {
                         self.allFolderContents.removeAll(where: { successfullyMoved.contains($0.url) })
                         self.resetClickTracking()
 
-                        let targetFocus = precomputedNextFocus ?? self.computeNextFocus(for: currentFocusURL, excluding: successfullyMoved)
+                        let targetFocus = precomputedNextFocus ?? self.computeNextFocus(for: currentFocusURL, excluding: successfullyMoved, preferPrevious: true)
 
                         if let next = targetFocus {
                             self.activeItemURL = next
