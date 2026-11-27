@@ -7,9 +7,15 @@ import Darwin
 class ThumbnailLoader {
     static let shared = ThumbnailLoader()
     private var activeTasks = 0
-    var maxTasks = 8
+    private var _maxTasks = 8
     private var pendingContinuations: [(UUID, CheckedContinuation<Void, Error>)] = []
     private let lock = NSLock()
+
+    /// Acceso protegido por lock: se escribe desde el main actor y se lee desde tareas concurrentes.
+    var maxTasks: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _maxTasks }
+        set { lock.lock(); defer { lock.unlock() }; _maxTasks = newValue }
+    }
 
     func wait() async throws {
         let id = UUID()
@@ -21,7 +27,7 @@ class ThumbnailLoader {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                if activeTasks < maxTasks {
+                if activeTasks < _maxTasks {
                     activeTasks += 1
                     lock.unlock()
                     continuation.resume(returning: ())
@@ -46,7 +52,7 @@ class ThumbnailLoader {
         lock.lock()
         activeTasks -= 1
 
-        if !pendingContinuations.isEmpty && activeTasks < maxTasks {
+        if !pendingContinuations.isEmpty && activeTasks < _maxTasks {
             activeTasks += 1
             let continuation = pendingContinuations.removeFirst().1
             lock.unlock()
@@ -1895,14 +1901,17 @@ class BrowserSession: ObservableObject {
                     batch.append(FileItem(url: fileURL, name: fileName, isDirectory: true, creationDate: fileDate, modificationDate: modDate, fileSize: fileSize, isLocal: isLocal, tagColor: tagColor))
                 }
 
-                if batch.count >= 100 {
+                // Lotes crecientes (100 → 500 → 2000) para evitar publicaciones O(n²) en carpetas grandes.
+                let batchThreshold = allItems.count < 100 ? 100 : (allItems.count < 600 ? 500 : 2000)
+                if batch.count >= batchThreshold {
                     allItems.append(contentsOf: batch)
                     batch.removeAll(keepingCapacity: true)
 
                     if !isReload {
                         if Task.isCancelled { return }
 
-                        let snapshot = allItems
+                        let order = await MainActor.run { self.currentSortOrder }
+                        let snapshot = self.sortItems(allItems, order: order)
                         let countSnapshot = otherCountLocal
                         await MainActor.run {
                             guard self.currentFolderURL == url else { return }
@@ -2002,9 +2011,19 @@ class BrowserSession: ObservableObject {
 
                         // Fase 2 (precargar el resto) SOLO en folders locales en la misma tarea cancelable
                         if isLocalFolder && !restItems.isEmpty {
-                            for item in restItems {
-                                guard !Task.isCancelled else { return }
-                                await ThumbnailCache.load(item: item, using: loader)
+                            await withTaskGroup(of: Void.self) { group in
+                                var iterator = restItems.makeIterator()
+                                // Ancho fijo; el semáforo de ThumbnailLoader sigue limitando la concurrencia real.
+                                for _ in 0..<12 {
+                                    guard let item = iterator.next() else { break }
+                                    group.addTask { await ThumbnailCache.load(item: item, using: loader) }
+                                }
+                                while await group.next() != nil {
+                                    if Task.isCancelled { group.cancelAll(); return }
+                                    if let item = iterator.next() {
+                                        group.addTask { await ThumbnailCache.load(item: item, using: loader) }
+                                    }
+                                }
                             }
                         }
                     }

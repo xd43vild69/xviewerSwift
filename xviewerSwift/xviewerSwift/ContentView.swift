@@ -59,6 +59,8 @@ extension String {
 
 class ThumbnailDiskCache {
     static let shared = ThumbnailDiskCache()
+    /// Cambiar este valor invalida las miniaturas guardadas (v2 = 240 px para pantallas retina).
+    static let defaultContext = "thumbnail-v2"
     private let cacheDirectory: URL
     
     private init() {
@@ -66,17 +68,18 @@ class ThumbnailDiskCache {
         let cachesDir = paths[0].appendingPathComponent("com.d13.xviewerSwift")
         self.cacheDirectory = cachesDir.appendingPathComponent("Thumbnails")
         try? FileManager.default.createDirectory(at: self.cacheDirectory, withIntermediateDirectories: true)
+        Task.detached(priority: .background) { [weak self] in self?.prune() }
     }
     
     // Cambio 2B: Agregar context para discriminar fullscreen vs thumbnail cache
-    private func cacheKey(for url: URL, modificationDate: Date, fileSize: Int64, context: String = "thumbnail") -> String {
+    private func cacheKey(for url: URL, modificationDate: Date, fileSize: Int64, context: String = ThumbnailDiskCache.defaultContext) -> String {
         let path = url.standardizedFileURL.path
         let modDate = modificationDate.timeIntervalSince1970
         let compositeString = "\(path)_\(modDate)_\(fileSize)_\(context)"
         return compositeString.sha256Hash()
     }
 
-    func get(for url: URL, modificationDate: Date, fileSize: Int64, context: String = "thumbnail") -> NSImage? {
+    func get(for url: URL, modificationDate: Date, fileSize: Int64, context: String = ThumbnailDiskCache.defaultContext) -> NSImage? {
         let key = cacheKey(for: url, modificationDate: modificationDate, fileSize: fileSize, context: context)
         let fileURL = cacheDirectory.appendingPathComponent(key)
         if FileManager.default.fileExists(atPath: fileURL.path) {
@@ -85,17 +88,48 @@ class ThumbnailDiskCache {
         return nil
     }
 
-    func set(_ image: NSImage, for url: URL, modificationDate: Date, fileSize: Int64, context: String = "thumbnail") {
+    func set(_ image: NSImage, for url: URL, modificationDate: Date, fileSize: Int64, context: String = ThumbnailDiskCache.defaultContext) {
         let key = cacheKey(for: url, modificationDate: modificationDate, fileSize: fileSize, context: context)
         let fileURL = cacheDirectory.appendingPathComponent(key)
         
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        guard let destination = CGImageDestinationCreateWithURL(fileURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        // Escritura atómica: archivo temporal único + rename, para no dejar JPEGs truncados.
+        let tmpURL = cacheDirectory.appendingPathComponent("\(key).\(UUID().uuidString).tmp")
+        guard let destination = CGImageDestinationCreateWithURL(tmpURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
         let options: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: 0.8
         ]
         CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
-        CGImageDestinationFinalize(destination)
+        guard CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            return
+        }
+        if (try? FileManager.default.replaceItemAt(fileURL, withItemAt: tmpURL)) == nil {
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
+    }
+
+    /// Poda el caché por fecha de acceso hasta quedar bajo `maxBytes`. También limpia .tmp huérfanos.
+    func prune(maxBytes: Int64 = 1_000_000_000) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentAccessDateKey, .contentModificationDateKey]
+        guard let files = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: keys) else { return }
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for f in files {
+            if f.pathExtension == "tmp" { try? fm.removeItem(at: f); continue }
+            let v = try? f.resourceValues(forKeys: Set(keys))
+            let size = Int64(v?.fileSize ?? 0)
+            let date = v?.contentAccessDate ?? v?.contentModificationDate ?? .distantPast
+            entries.append((f, size, date))
+            total += size
+        }
+        guard total > maxBytes else { return }
+        for e in entries.sorted(by: { $0.date < $1.date }) {
+            try? fm.removeItem(at: e.url)
+            total -= e.size
+            if total <= maxBytes * 8 / 10 { break }
+        }
     }
     
     func clear() {
@@ -121,6 +155,8 @@ final class CachedThumbnail {
 
 class ThumbnailCache {
     static let shared = ThumbnailCache()
+    /// Lado máximo en píxeles de las miniaturas locales (celda de 110 pt → ~220 px en retina).
+    static let localPixelSize = 240
     private let cache = NSCache<NSURL, CachedThumbnail>()
 
     private init() {
@@ -189,7 +225,7 @@ extension ThumbnailCache {
                     let options: [CFString: Any] = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 160,
+                        kCGImageSourceThumbnailMaxPixelSize: ThumbnailCache.localPixelSize,
                         kCGImageSourceShouldCache: true
                     ]
                     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
@@ -214,7 +250,7 @@ extension ThumbnailCache {
                         kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
                         kCGImageSourceCreateThumbnailWithTransform: true,
                         // Estrategia 4: downscaling adaptativo (80px en remoto vs 160px local) — ahorra 75% bytes
-                        kCGImageSourceThumbnailMaxPixelSize: item.isLocal ? 160 : 80,
+                        kCGImageSourceThumbnailMaxPixelSize: item.isLocal ? ThumbnailCache.localPixelSize : 80,
                         kCGImageSourceShouldCache: false  // remoto: no inflar memoria; ya cacheamos a disco
                     ]
                     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
@@ -236,7 +272,7 @@ extension ThumbnailCache {
 
                 // Fallback: sin thumb embebido → QuickLook (con downscaling en remoto)
                 // Estrategia 4: solicitar 80x80 en remoto (80% menos bytes que 160x160)
-                let pixelSize: CGFloat = item.isLocal ? 160 : 80
+                let pixelSize: CGFloat = item.isLocal ? CGFloat(ThumbnailCache.localPixelSize) : 80
                 let size = CGSize(width: pixelSize, height: pixelSize)
                 let request = QLThumbnailGenerator.Request(fileAt: url, size: size, scale: 2.0, representationTypes: .thumbnail)
                 guard let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return nil }
