@@ -96,10 +96,16 @@ class FileOperationState: ObservableObject {
 }
 
 // MARK: - Undo/Redo Types
+/// Ruta original y ruta final real de un archivo movido (el nombre puede cambiar por colisión).
+struct MovedItem {
+    let from: URL
+    let to: URL
+}
+
 enum FileOperationType {
-    case move(sources: [URL], destination: URL)
+    case move(items: [MovedItem])
     case copy(destinations: [URL])
-    case rename(source: URL, oldName: String)
+    case rename(from: URL, to: URL)
     case createFolder(folderURL: URL)
     case delete(source: URL)
     case overwrite(target: URL, backup: URL)
@@ -111,13 +117,13 @@ struct UndoableAction {
 
     var actionDescription: String {
         switch operation {
-        case .move(let sources, _):
-            let count = sources.count
-            return count == 1 ? "Moved '\(sources[0].lastPathComponent)'" : "Moved \(count) items"
+        case .move(let items):
+            let count = items.count
+            return count == 1 ? "Moved '\(items[0].from.lastPathComponent)'" : "Moved \(count) items"
         case .copy(let destinations):
             let count = destinations.count
             return count == 1 ? "Copied '\(destinations[0].lastPathComponent)'" : "Copied \(count) items"
-        case .rename(_, let oldName): return "Renamed '\(oldName)'"
+        case .rename(let from, _): return "Renamed '\(from.lastPathComponent)'"
         case .createFolder(let url): return "Created '\(url.lastPathComponent)'"
         case .delete(let source): return "Deleted '\(source.lastPathComponent)'"
         case .overwrite(let target, _): return "Edited '\(target.lastPathComponent)'"
@@ -128,12 +134,18 @@ struct UndoableAction {
 @MainActor
 class BrowserSession: ObservableObject {
     @Published var currentColumnCount: Int = 1
-    @Published var currentFolderURL: URL?
+    /// Cuadrícula o lista; los paneles nuevos arrancan con la última elegida.
+    @Published var viewMode: PaneViewMode = .saved {
+        didSet { UserDefaults.standard.set(viewMode.rawValue, forKey: PaneViewMode.defaultsKey) }
+    }
+    @Published var currentFolderURL: URL? {
+        didSet { if oldValue != currentFolderURL { updateWatcher() } }
+    }
     @Published var folderContents: [FileItem] = []
     @Published var fullScreenImageURL: URL?
     @Published var selectedItemURLs: Set<URL> = []
     @Published var activeItemURL: URL?
-    @Published var currentSortOrder: SortOrder = .name {
+    @Published var currentSortOrder: SortOrder = .date {
         didSet {
             self.allFolderContents = self.sortItems(allFolderContents)
             updateFilteredFolderContents()
@@ -141,8 +153,8 @@ class BrowserSession: ObservableObject {
     }
     @Published var metadataString: String = ""
     @Published var otherFileCount: Int = 0
-    @Published var isScrolling: Bool = false
-    @Published var showAllFiles: Bool = false
+    /// Activo por defecto: ocultar archivos hace que una carpeta con contenido parezca vacía.
+    @Published var showAllFiles: Bool = true
 
     @Published var filterText: String = "" {
         didSet {
@@ -153,6 +165,7 @@ class BrowserSession: ObservableObject {
     var allFolderContents: [FileItem] = []
 
     func updateFilteredFolderContents() {
+        keepsScrollPosition = false
         let trimmedFilter = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedFilter.isEmpty {
             self.folderContents = allFolderContents
@@ -179,9 +192,24 @@ class BrowserSession: ObservableObject {
     /// (incluyendo Enter key y navegar a carpeta padre, que antes no registraban).
     weak var sidebarManager: SidebarManager?
 
+    /// La carpeta actual ya se listó al menos una vez; distingue recargar de entrar por primera vez.
+    private var hasLoadedFolder = false
+    /// Archivos a seleccionar cuando termine la recarga en curso (recién pegados, renombrados...).
+    private var pendingSelection: [URL] = []
+    /// La última actualización no debe mover el scroll: el usuario puede estar viendo otra zona.
+    private(set) var keepsScrollPosition = false
+
+    private var watcher: FolderWatcher?
+    private var isWatching = false
+    private var needsAutoRefresh = false
+    private var autoRefreshTask: Task<Void, Never>?
+
     /// Range selection state: tracks anchor point for Shift+Arrow deselection (Finder-style)
     var selectionAnchorURL: URL?
-    var selectionAnchorIndex: Int?
+    private var selectionAnchorIndex: Int? {
+        guard let anchor = selectionAnchorURL else { return nil }
+        return folderContents.firstIndex(where: { $0.url == anchor })
+    }
     /// Selection that existed when the anchor was set (e.g. Ctrl+Click disjunct sets).
     /// Each Shift+Arrow computes `base ∪ range` so contracting the range deselects correctly.
     var selectionBaseURLs: Set<URL> = []
@@ -207,6 +235,8 @@ class BrowserSession: ObservableObject {
     @Published var compareImageURLs: [URL]? = nil
     @Published private(set) var undoHistory: [UndoableAction] = []
     @Published private(set) var canUndo: Bool = false
+    /// Aumenta cuando un undo ya terminó en disco, para que el otro panel se recargue a tiempo.
+    @Published private(set) var completedUndoCount = 0
 
     // Navigation history stack (back/forward)
     @Published var navigationHistory: [URL] = []
@@ -223,9 +253,9 @@ class BrowserSession: ObservableObject {
         lastClickTime = 0
     }
 
-    func handleItemClick(_ item: FileItem, loadFolderAction: (URL) -> Void) {
+    func handleItemClick(_ item: FileItem, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags, loadFolderAction: (URL) -> Void) {
         let now = ProcessInfo.processInfo.systemUptime
-        let isDoubleClick = (lastClickURL == item.url) && ((now - lastClickTime) < NSEvent.doubleClickInterval)
+        let isDoubleClick = modifiers.isDisjoint(with: [.shift, .command]) && (lastClickURL == item.url) && ((now - lastClickTime) < NSEvent.doubleClickInterval)
 
         if isDoubleClick {
             resetClickTracking()
@@ -233,7 +263,7 @@ class BrowserSession: ObservableObject {
                 self.activeItemURL = item.url
                 self.selectedItemURLs = [item.url]
                 loadFolderAction(item.url)
-            } else if item.isImage {
+            } else if item.isMedia {
                 self.activeItemURL = item.url
                 self.selectedItemURLs = [item.url]
                 self.fullScreenImageURL = item.url
@@ -241,7 +271,12 @@ class BrowserSession: ObservableObject {
         } else {
             lastClickURL = item.url
             lastClickTime = now
-            if NSEvent.modifierFlags.contains(.command) || NSEvent.modifierFlags.contains(.shift) {
+            if !modifiers.isDisjoint(with: [.shift, .command]) { resetClickTracking() }
+            if modifiers.contains(.shift) {
+                self.extendSelection(to: item.url)
+                return
+            }
+            if modifiers.contains(.command) {
                 if self.selectedItemURLs.contains(item.url) {
                     self.selectedItemURLs.remove(item.url)
                 } else {
@@ -263,8 +298,17 @@ class BrowserSession: ObservableObject {
         folderContents.filter { !$0.isDirectory && $0.isImage }
     }
 
+    /// Imágenes y videos, en el orden de la cuadrícula: lo que recorre el visor a pantalla completa.
+    var mediaItems: [FileItem] {
+        folderContents.filter { !$0.isDirectory && $0.isMedia }
+    }
+
+    var videoCount: Int {
+        folderContents.filter { !$0.isDirectory && $0.isVideo }.count
+    }
+
     var otherFilesDisplayCount: Int {
-        showAllFiles ? folderContents.filter { !$0.isDirectory && !$0.isImage }.count : otherFileCount
+        showAllFiles ? folderContents.filter { !$0.isDirectory && !$0.isMedia }.count : otherFileCount
     }
 
     var canGoBack: Bool {
@@ -287,6 +331,7 @@ class BrowserSession: ObservableObject {
         other.preloadTask?.cancel()
 
         swap(&self.currentColumnCount, &other.currentColumnCount)
+        swap(&self.viewMode, &other.viewMode)
         swap(&self.currentFolderURL, &other.currentFolderURL)
         swap(&self.folderContents, &other.folderContents)
         swap(&self.allFolderContents, &other.allFolderContents)
@@ -296,12 +341,12 @@ class BrowserSession: ObservableObject {
         swap(&self.currentSortOrder, &other.currentSortOrder)
         swap(&self.metadataString, &other.metadataString)
         swap(&self.otherFileCount, &other.otherFileCount)
-        swap(&self.isScrolling, &other.isScrolling)
         swap(&self.showAllFiles, &other.showAllFiles)
         swap(&self.filterText, &other.filterText)
         swap(&self.isFilterBarPresented, &other.isFilterBarPresented)
         swap(&self.selectionAnchorURL, &other.selectionAnchorURL)
-        swap(&self.selectionAnchorIndex, &other.selectionAnchorIndex)
+        swap(&self.hasLoadedFolder, &other.hasLoadedFolder)
+        swap(&self.pendingSelection, &other.pendingSelection)
         swap(&self.selectionBaseURLs, &other.selectionBaseURLs)
         swap(&self.thumbnailLoader, &other.thumbnailLoader)
         swap(&self.isShowingProperties, &other.isShowingProperties)
@@ -334,12 +379,12 @@ class BrowserSession: ObservableObject {
         pasteboard.writeObjects(self.selectedItemURLs.map { $0 as NSURL })
     }
     
-    func pasteFromClipboard(move: Bool = false) {
+    func pasteFromClipboard(move: Bool = false, completion: (() -> Void)? = nil) {
         guard let targetFolder = self.currentFolderURL else { return }
         let pasteboard = NSPasteboard.general
 
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty {
-            let fileURLs = urls.filter { $0.isFileURL }
+            let fileURLs = withoutPairedRAWs(urls.filter { $0.isFileURL })
             guard !fileURLs.isEmpty else { return }
 
             let operationID = UUID()
@@ -359,7 +404,7 @@ class BrowserSession: ObservableObject {
 
                 let fm = FileManager.default
                 var successfullyProcessed: [URL] = []
-                var processedSet: Set<URL> = []
+                var pastedURLs: [URL] = []
 
                 do {
                     for sourceURL in fileURLs {
@@ -380,15 +425,13 @@ class BrowserSession: ObservableObject {
                         if isJpeg {
                             do {
                                 if move {
-                                    let companionSource = self.findCompanionCR2(for: sourceURL)
-                                    _ = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: targetFolder, isCopy: false)
+                                    let (destJpeg, _) = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: targetFolder, isCopy: false)
+                                    pastedURLs.append(destJpeg)
                                     successfullyProcessed.append(sourceURL)
-                                    processedSet.insert(sourceURL)
-                                    if let cr2 = companionSource {
-                                        processedSet.insert(cr2)
-                                    }
                                 } else {
-                                    _ = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: targetFolder, isCopy: true)
+                                    let (destJpeg, destRaw) = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: targetFolder, isCopy: true)
+                                    pastedURLs.append(destJpeg)
+                                    if let destRaw { pastedURLs.append(destRaw) }
                                     successfullyProcessed.append(sourceURL)
                                 }
                             } catch {
@@ -409,10 +452,10 @@ class BrowserSession: ObservableObject {
                             do {
                                 if move {
                                     try fm.moveItem(at: sourceURL, to: finalURL)
-                                    processedSet.insert(sourceURL)
                                 } else {
                                     try fm.copyItem(at: sourceURL, to: finalURL)
                                 }
+                                pastedURLs.append(finalURL)
                                 successfullyProcessed.append(sourceURL)
                             } catch {
                                 print("Error \(move ? "moving" : "copying") file \(fileName): \(error)")
@@ -432,7 +475,7 @@ class BrowserSession: ObservableObject {
 
                     if !successfullyProcessed.isEmpty {
                         if !move {
-                            let destinations = successfullyProcessed
+                            let destinations = pastedURLs
                             DispatchQueue.main.async { [weak self] in
                                 self?.recordOperation(.copy(destinations: destinations))
                             }
@@ -440,19 +483,11 @@ class BrowserSession: ObservableObject {
 
                         DispatchQueue.main.async { [weak self] in
                             if move {
-                                let nextFocus = self?.computeNextFocus(for: self?.activeItemURL ?? self?.folderContents.first?.url ?? URL(fileURLWithPath: "/"), excluding: processedSet)
-                                self?.loadFolder(url: targetFolder, sidebarManager: nil)
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                    if let next = nextFocus {
-                                        self?.activeItemURL = next
-                                        self?.selectedItemURLs = [next]
-                                    }
-                                }
                                 self?.showNotification("Moved \(successfullyProcessed.count) items")
-                            } else {
-                                self?.loadFolder(url: targetFolder, sidebarManager: nil)
                             }
+                            self?.refresh(selecting: pastedURLs)
                             self?.fileOperation.reset()
+                            completion?()
                         }
                     } else {
                         DispatchQueue.main.async { [weak self] in
@@ -476,7 +511,7 @@ class BrowserSession: ObservableObject {
                     do {
                         try pngData.write(to: destinationURL)
                         DispatchQueue.main.async { [weak self] in
-                            self?.loadFolder(url: targetFolder, sidebarManager: nil)
+                            self?.refresh(selecting: [destinationURL])
                         }
                     } catch {
                         print("Error saving image: \(error)")
@@ -499,6 +534,68 @@ class BrowserSession: ObservableObject {
 
     func selectAllItemsAndFolders() {
         self.selectedItemURLs = Set(self.folderContents.map { $0.url })
+    }
+
+    // MARK: - Búsqueda al escribir
+
+    private var typedPrefix = ""
+    private var lastTypedTime: TimeInterval = 0
+    private static let typingTimeout: TimeInterval = 1.0
+
+    /// Selecciona el primer elemento cuyo nombre empieza con lo tecleado, como el Finder.
+    /// Repetir una misma letra recorre los elementos que empiezan con ella.
+    /// - Returns: `false` si la tecla no pertenece a la búsqueda (p. ej. un espacio que debe abrir el archivo).
+    @discardableResult
+    func typeSelect(_ character: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        if now - lastTypedTime > Self.typingTimeout { typedPrefix = "" }
+        let candidate = typedPrefix + character
+
+        func firstMatch(_ prefix: String) -> FileItem? {
+            folderContents.first {
+                $0.name.range(of: prefix, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+
+        // El espacio también abre archivos: solo cuenta como texto si continúa un nombre real.
+        if character == " " && (typedPrefix.isEmpty || firstMatch(candidate) == nil) { return false }
+
+        typedPrefix = candidate
+        lastTypedTime = now
+
+        if candidate.count > 1, let match = firstMatch(candidate) {
+            activeItemURL = match.url
+            selectedItemURLs = [match.url]
+        } else if Set(candidate.lowercased()).count == 1 {
+            jumpToFirstItem(startingWith: character)
+        }
+        return true
+    }
+
+    /// Duplica la selección en la misma carpeta (⌘D) y deja seleccionadas las copias.
+    func duplicateSelected() {
+        guard let folder = currentFolderURL else { return }
+        let selected = folderContents.map(\.url).filter { selectedItemURLs.contains($0) }
+        guard !selected.isEmpty else { return }
+
+        moveFiles(urls: selected, to: folder, isCopy: true, onCopied: { [weak self] copies in
+            if copies.isEmpty {
+                NSSound.beep()
+                self?.showNotification("❌ No se pudo duplicar")
+            } else {
+                self?.refresh(selecting: copies)
+            }
+        })
+    }
+
+    /// Abre las propiedades del archivo seleccionado (⌘I).
+    func showPropertiesOfSelection() {
+        guard selectedItemURLs.count == 1, let url = selectedItemURLs.first,
+              let item = folderContents.first(where: { $0.url == url }), !item.isDirectory else {
+            showNotification("Selecciona un solo archivo para ver sus propiedades")
+            return
+        }
+        propertiesURL = url
+        isShowingProperties = true
     }
 
     func jumpToFirstItem(startingWith character: String) {
@@ -671,6 +768,7 @@ class BrowserSession: ObservableObject {
             let operationID = UUID()
             fileOperation.cancellationToken = operationID
 
+            let targets = withoutPairedRAWs(Array(targets))
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
 
@@ -773,10 +871,22 @@ class BrowserSession: ObservableObject {
         for rawExt in Self.supportedRawExtensions {
             let rawURL = directory.appendingPathComponent("\(baseName).\(rawExt)")
             if FileManager.default.fileExists(atPath: rawURL.path) {
-                return rawURL
+                // El disco no distingue mayúsculas: usa el nombre real (.CR2) para que coincida con la cuadrícula.
+                let realPath = (try? rawURL.resourceValues(forKeys: [.canonicalPathKey]))?.canonicalPath
+                let realName = realPath.map { ($0 as NSString).lastPathComponent } ?? rawURL.lastPathComponent
+                return directory.appendingPathComponent(realName)
             }
         }
         return nil
+    }
+
+    /// Quita los RAW cuyo JPEG también está en la lista: ya viajan con él, y procesarlos
+    /// aparte los duplicaría o haría fallar al JPEG por colisión.
+    private func withoutPairedRAWs(_ urls: [URL]) -> [URL] {
+        let companions = Set(urls
+            .filter { ["jpg", "jpeg"].contains($0.pathExtension.lowercased()) }
+            .compactMap { findCompanionCR2(for: $0)?.standardizedFileURL.path })
+        return urls.filter { !companions.contains($0.standardizedFileURL.path) }
     }
 
     private func nextAvailableName(baseName: String, extension ext: String, in folder: URL) -> String {
@@ -835,21 +945,29 @@ class BrowserSession: ObservableObject {
                          userInfo: [NSLocalizedDescriptionKey: "RAW file already exists at destination"])
         }
 
+        var jpegDone = false
         do {
             if isCopy {
                 try fm.copyItem(at: jpegURL, to: finalJpegURL)
+                jpegDone = true
                 if let companion = companion, let finalCR2 = finalCR2URL {
                     try fm.copyItem(at: companion, to: finalCR2)
                 }
             } else {
                 try fm.moveItem(at: jpegURL, to: finalJpegURL)
+                jpegDone = true
                 if let companion = companion, let finalCR2 = finalCR2URL {
                     try fm.moveItem(at: companion, to: finalCR2)
                 }
             }
         } catch {
-            if !isCopy && fm.fileExists(atPath: finalJpegURL.path) {
-                try? fm.removeItem(at: finalJpegURL)
+            // Falló el RAW: regresar el JPEG a su lugar. Solo se borra el destino si es una copia.
+            if jpegDone {
+                if isCopy {
+                    try? fm.removeItem(at: finalJpegURL)
+                } else {
+                    try? fm.moveItem(at: finalJpegURL, to: jpegURL)
+                }
             }
             throw error
         }
@@ -859,15 +977,18 @@ class BrowserSession: ObservableObject {
 
     /// Mueve (por defecto) o copia archivos al directorio destino.
     /// En modo copia los archivos de origen se conservan y la selección no cambia.
-    func moveFiles(urls: [URL], to destinationDir: URL, isCopy: Bool = false, completion: (() -> Void)? = nil) {
+    func moveFiles(urls: [URL], to destinationDir: URL, isCopy: Bool = false, onCopied: (([URL]) -> Void)? = nil, completion: (() -> Void)? = nil) {
         resetClickTracking()
         let operationID = UUID()
         fileOperation.cancellationToken = operationID
 
         // Pre-computar el siguiente foco en el hilo principal antes del movimiento asíncrono
         let currentFocusURL = self.activeItemURL ?? self.selectedItemURLs.first ?? self.folderContents.first?.url ?? URL(fileURLWithPath: "/")
-        let precomputedNextFocus = !isCopy ? computeNextFocus(for: currentFocusURL, excluding: Set(urls), preferPrevious: true) : nil
+        // Si el elemento activo no se mueve (p. ej. archivos soltados desde Finder), conserva el foco.
+        let keepsFocus = self.activeItemURL.map { !urls.contains($0) } ?? false
+        let precomputedNextFocus = keepsFocus ? self.activeItemURL : !isCopy ? computeNextFocus(for: currentFocusURL, excluding: Set(urls), preferPrevious: true) : nil
 
+        let urls = withoutPairedRAWs(urls)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
 
@@ -881,6 +1002,7 @@ class BrowserSession: ObservableObject {
             defer { if destAccessed { destinationDir.stopAccessingSecurityScopedResource() } }
 
             var successfullyMoved: Set<URL> = []
+            var movedItems: [MovedItem] = []
             var copiedDestinations: [URL] = []
             let fm = FileManager.default
 
@@ -902,8 +1024,10 @@ class BrowserSession: ObservableObject {
                                 if let destCR2 { copiedDestinations.append(destCR2) }
                             } else {
                                 successfullyMoved.insert(sourceURL)
+                                movedItems.append(MovedItem(from: sourceURL, to: destJpeg))
                                 if let cr2Source = companionSource {
                                     successfullyMoved.insert(cr2Source)
+                                    if let destCR2 { movedItems.append(MovedItem(from: cr2Source, to: destCR2)) }
                                 }
                             }
                         } catch {
@@ -929,6 +1053,7 @@ class BrowserSession: ObservableObject {
                             } else {
                                 try fm.moveItem(at: sourceURL, to: finalURL)
                                 successfullyMoved.insert(sourceURL)
+                                movedItems.append(MovedItem(from: sourceURL, to: finalURL))
                             }
                         } catch {
                             print("Error \(isCopy ? "copying" : "moving") file \(fileName): \(error)")
@@ -956,11 +1081,13 @@ class BrowserSession: ObservableObject {
                             self?.recordOperation(.copy(destinations: destinations))
                         }
                         self?.fileOperation.reset()
+                        onCopied?(destinations)
                         completion?()
                     }
                 } else if !successfullyMoved.isEmpty {
+                    let items = movedItems
                     DispatchQueue.main.async { [weak self] in
-                        self?.recordOperation(.move(sources: Array(successfullyMoved), destination: destinationDir))
+                        self?.recordOperation(.move(items: items))
                     }
 
                     DispatchQueue.main.async { [weak self] in
@@ -1110,15 +1237,13 @@ class BrowserSession: ObservableObject {
                 try fm.moveItem(at: itemURL, to: destURL)
             }
             
-            loadFolder(url: currentDir, sidebarManager: nil)
+            refresh(selecting: [finalURL])
 
             // Delay (no solo async) para dejar que el tracking loop del menú contextual
             // termine de cerrarse antes de mostrar el NSAlert modal; si no, el accessory
             // textField del alert no queda enfocado (a diferencia del rename por F2,
             // que no viene de un menú).
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                self.selectedItemURLs = [finalURL]
-                self.activeItemURL = finalURL
                 self.promptSingleRename(for: finalURL)
             }
 
@@ -1153,9 +1278,7 @@ class BrowserSession: ObservableObject {
             do {
                 try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true, attributes: nil)
                 recordOperation(.createFolder(folderURL: newURL))
-                // Pre-register the new folder in history so loadFolder() restores focus to it
-                self.folderHistory[currentDir] = newURL
-                loadFolder(url: currentDir, sidebarManager: nil) // Refresh the view
+                refresh(selecting: [newURL])
             } catch {
                 print("Error creating folder: \(error)")
                 NSSound.beep()
@@ -1310,6 +1433,15 @@ class BrowserSession: ObservableObject {
         }
     }
     
+    /// Ancho y de una sola línea: los nombres largos se desplazan en vez de partirse.
+    private static func makeRenameField() -> NSTextField {
+        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 520, height: 24))
+        textField.usesSingleLineMode = true
+        textField.cell?.wraps = false
+        textField.cell?.isScrollable = true
+        return textField
+    }
+
     func promptSingleRename(for url: URL) {
         let baseName = url.deletingPathExtension().lastPathComponent
         let alert = NSAlert()
@@ -1317,7 +1449,7 @@ class BrowserSession: ObservableObject {
         alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
 
-        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        let textField = Self.makeRenameField()
         textField.stringValue = baseName
         alert.accessoryView = textField
 
@@ -1354,7 +1486,7 @@ class BrowserSession: ObservableObject {
         alert.addButton(withTitle: self.selectedItemURLs.count > 1 ? "Rename" : "Rename All")
         alert.addButton(withTitle: "Cancel")
         
-        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        let textField = Self.makeRenameField()
         alert.accessoryView = textField
         
         alert.layout()
@@ -1373,7 +1505,7 @@ class BrowserSession: ObservableObject {
         let ext = originalURL.pathExtension
         let newURL = ext.isEmpty ? directory.appendingPathComponent(newBaseName) : directory.appendingPathComponent("\(newBaseName).\(ext)")
 
-        Task { await processRenames(moves: [(originalURL, newURL)], focusURL: originalURL) }
+        Task { await processRenames(moves: [(originalURL, newURL)]) }
     }
 
     func executeBulkRename(baseName: String) {
@@ -1383,7 +1515,8 @@ class BrowserSession: ObservableObject {
         if self.selectedItemURLs.count > 1 {
             filesToRename = self.folderContents.filter { self.selectedItemURLs.contains($0.url) && !$0.isDirectory }
         } else {
-            filesToRename = self.folderContents.filter { !$0.isDirectory }
+            // Sin selección múltiple solo imágenes y videos, no los demás archivos que ahora se ven
+            filesToRename = self.folderContents.filter { $0.isMedia && !$0.isDirectory }
         }
 
         var moves: [(URL, URL)] = []
@@ -1398,20 +1531,13 @@ class BrowserSession: ObservableObject {
 
         let logStr = moves.map { "\($0.0.lastPathComponent) -> \($0.1.lastPathComponent)" }.joined(separator: "\n")
         try? logStr.write(toFile: "/tmp/rename_log.txt", atomically: true, encoding: .utf8)
-        Task { await processRenames(moves: moves, focusURL: self.activeItemURL) }
+        Task { await processRenames(moves: moves) }
     }
 
     @MainActor
-    func processRenames(moves: [(URL, URL)], focusURL: URL? = nil) async {
-        // Register undo ONLY for single-item rename
-        if moves.count == 1 {
-            let (sourceURL, _) = moves[0]
-            let oldName = sourceURL.lastPathComponent
-            recordOperation(.rename(source: sourceURL, oldName: oldName))
-        }
-
+    func processRenames(moves: [(URL, URL)]) async {
         let parentFolder = self.currentFolderURL
-        let renamingURLs = Set(moves.map { $0.0 })
+        let selectedBefore = self.selectedItemURLs
 
         let operationID = UUID()
         fileOperation.cancellationToken = operationID
@@ -1427,7 +1553,9 @@ class BrowserSession: ObservableObject {
 
                 do {
                     var processedCount = 0
-                    var tempMoves: [(URL, URL)] = []
+                    var tempMoves: [(source: URL, temp: URL, destination: URL)] = []
+                    var renamed: [MovedItem] = []
+                    var failedCount = 0
 
                     // Phase 1: Rename to temporary names to avoid intra-batch collisions
                     for (source, destination) in moves {
@@ -1447,8 +1575,9 @@ class BrowserSession: ObservableObject {
 
                         do {
                             try FileManager.default.moveItem(at: source, to: tempURL)
-                            tempMoves.append((tempURL, destination))
+                            tempMoves.append((source, tempURL, destination))
                         } catch {
+                            failedCount += 1
                             print("Error creating temp file for \(source.lastPathComponent): \(error)")
                         }
 
@@ -1464,23 +1593,20 @@ class BrowserSession: ObservableObject {
                         }
                     }
 
-                    // Phase 2: Rename to final names
-                    for (tempURL, destination) in tempMoves {
-                        if self.fileOperation.cancellationToken != operationID { break }
-
+                    // Phase 2: Rename to final names. No se cancela a medias: dejaría nombres temporales.
+                    for (source, tempURL, destination) in tempMoves {
                         do {
-                            if FileManager.default.fileExists(atPath: destination.path) {
-                                print("File already exists at destination: \(destination.path)")
-                                processedCount += 1
-                                DispatchQueue.main.async { [weak self] in
-                                    self?.fileOperation.processedCount = processedCount
-                                    self?.fileOperation.progress = Double(processedCount) / Double(moves.count * 2)
-                                }
-                                continue
-                            }
+                            // moveItem falla si el destino ya existe; nunca sobrescribe.
                             try FileManager.default.moveItem(at: tempURL, to: destination)
+                            renamed.append(MovedItem(from: source, to: destination))
                         } catch {
+                            failedCount += 1
                             print("Error renaming temp file to \(destination.lastPathComponent): \(error)")
+                            do {
+                                try FileManager.default.moveItem(at: tempURL, to: source)
+                            } catch {
+                                print("Could not restore original name of \(source.lastPathComponent): \(error)")
+                            }
                         }
 
                         processedCount += 1
@@ -1491,17 +1617,19 @@ class BrowserSession: ObservableObject {
                         }
                     }
 
+                    let completed = renamed
+                    let failures = failedCount
                     DispatchQueue.main.async { [weak self] in
-                        if let url = self?.currentFolderURL {
-                            let nextFocus = focusURL.flatMap { self?.computeNextFocus(for: $0, excluding: renamingURLs) }
-                            self?.loadFolder(url: url, sidebarManager: nil)
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                if let next = nextFocus {
-                                    self?.activeItemURL = next
-                                    self?.selectedItemURLs = [next]
-                                }
-                            }
+                        // Undo solo para renombrado individual, y solo si realmente ocurrió
+                        if moves.count == 1, let item = completed.first {
+                            self?.recordOperation(.rename(from: item.from, to: item.to))
                         }
+                        if failures > 0 {
+                            self?.showNotification("⚠️ No se pudo renombrar: \(failures) (¿el nombre ya existe?)")
+                        }
+                        // Lo renombrado sigue seleccionado, con su nombre nuevo
+                        let toSelect = completed.filter { moves.count == 1 || selectedBefore.contains($0.from) }
+                        self?.refresh(selecting: toSelect.map(\.to))
                         self?.fileOperation.reset()
                         continuation.resume()
                     }
@@ -1520,7 +1648,7 @@ class BrowserSession: ObservableObject {
     
     func navigateToFirst() {
         if self.fullScreenImageURL != nil {
-            if let first = imageItems.first {
+            if let first = mediaItems.first {
                 self.fullScreenImageURL = first.url
                 self.activeItemURL = first.url
                 self.selectedItemURLs = [first.url]
@@ -1536,7 +1664,7 @@ class BrowserSession: ObservableObject {
     
     func navigateToLast() {
         if self.fullScreenImageURL != nil {
-            if let last = imageItems.last {
+            if let last = mediaItems.last {
                 self.fullScreenImageURL = last.url
                 self.activeItemURL = last.url
                 self.selectedItemURLs = [last.url]
@@ -1581,17 +1709,7 @@ class BrowserSession: ObservableObject {
         if let newURL = targetURL {
             self.activeItemURL = newURL
             if shift {
-                // Range selection with anchor (Finder-style)
-                if selectionAnchorURL == nil {
-                    updateSelectionAnchor(currentSelected)
-                }
-                if let anchorIdx = selectionAnchorIndex,
-                   let newIdx = self.folderContents.firstIndex(where: { $0.url == newURL }) {
-                    let rangeItems = computeSelectionRange(from: anchorIdx, to: newIdx)
-                    // base ∪ range: contracting the range deselects items outside it,
-                    // while preserving Ctrl+Click selections captured in the base.
-                    selectedItemURLs = selectionBaseURLs.union(rangeItems)
-                }
+                extendSelection(to: newURL, from: currentSelected)
             } else {
                 // No shift: single selection + reset anchor
                 self.selectedItemURLs = [newURL]
@@ -1615,17 +1733,7 @@ class BrowserSession: ObservableObject {
             let newURL = self.folderContents[newIndex].url
             self.activeItemURL = newURL
             if shift {
-                // Range selection with anchor (Finder-style)
-                if selectionAnchorURL == nil {
-                    updateSelectionAnchor(currentSelected)
-                }
-                if let anchorIdx = selectionAnchorIndex,
-                   let newIdx = self.folderContents.firstIndex(where: { $0.url == newURL }) {
-                    let rangeItems = computeSelectionRange(from: anchorIdx, to: newIdx)
-                    // base ∪ range: contracting the range deselects items outside it,
-                    // while preserving Ctrl+Click selections captured in the base.
-                    selectedItemURLs = selectionBaseURLs.union(rangeItems)
-                }
+                extendSelection(to: newURL, from: currentSelected)
             } else {
                 // No shift: single selection + reset anchor
                 self.selectedItemURLs = [newURL]
@@ -1636,7 +1744,7 @@ class BrowserSession: ObservableObject {
     
     func navigateFullScreen(direction: Int) {
         guard let currentURL = self.fullScreenImageURL else { return }
-        let images = imageItems
+        let images = mediaItems
         guard let currentIndex = images.firstIndex(where: { 
             $0.url == currentURL || $0.url.standardized == currentURL.standardized || $0.url.path == currentURL.path 
         }) else { return }
@@ -1657,7 +1765,7 @@ class BrowserSession: ObservableObject {
         if let item = self.folderContents.first(where: { $0.url == selected }) {
             if item.isDirectory {
                 loadFolder(url: item.url, sidebarManager: nil)
-            } else if item.isImage {
+            } else if item.isMedia {
                 self.fullScreenImageURL = item.url
             }
         }
@@ -1725,13 +1833,14 @@ class BrowserSession: ObservableObject {
             if $0.isDirectory && !$1.isDirectory { return true }
             if !$0.isDirectory && $1.isDirectory { return false }
             
+            // Los empates se resuelven por nombre para que el orden no cambie entre recargas.
             switch order {
-            case .name:
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            case .date:
+            case .date where $0.creationDate != $1.creationDate:
                 return $0.creationDate > $1.creationDate
-            case .size:
+            case .size where $0.fileSize != $1.fileSize:
                 return $0.fileSize > $1.fileSize
+            default:
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
         }
     }
@@ -1741,7 +1850,8 @@ class BrowserSession: ObservableObject {
     }
     
     func loadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool = true, isReload: Bool = false) {
-        resetClickTracking()
+        // Una recarga no debe romper un doble clic a medias
+        if !isReload { resetClickTracking() }
         loadTask?.cancel()
         preloadTask?.cancel()
 
@@ -1754,6 +1864,10 @@ class BrowserSession: ObservableObject {
                 if Task.isCancelled { return }
 
                 if !isConnected {
+                    if isReload {
+                        await MainActor.run { self.showNotification("⚠️ Network folder unavailable") }
+                        return
+                    }
                     await MainActor.run {
                         self.showNotification("⚠️ Network folder unavailable - loading home")
                     }
@@ -1781,7 +1895,156 @@ class BrowserSession: ObservableObject {
         loadFolder(url: url, sidebarManager: sidebarManager, pushToHistory: false, isReload: true)
     }
 
-    private func performLoadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool, isReload: Bool = false) {
+    /// Vuelve a leer la carpeta actual conservando filtro, historial y scroll.
+    /// Si se indican archivos, quedan seleccionados al terminar.
+    func refresh(selecting urls: [URL] = []) {
+        pendingSelection = urls
+        reloadCurrentFolder()
+    }
+
+    /// Abre el destino de "Ir a la ruta", selecciona el archivo y avisa si faltó una parte.
+    func go(to destination: PathDestination) {
+        let folder = destination.folder
+        // Un archivo que el filtro del ojo ocultaría no se podría seleccionar.
+        if let file = destination.file, !showAllFiles,
+           !["jpg", "jpeg", "png", "gif", "heic", "webp"].contains(file.pathExtension.lowercased()),
+           !FileItem.isVideoURL(file) {
+            showAllFiles = true
+        }
+
+        if currentFolderURL?.standardizedFileURL.path == folder.standardizedFileURL.path {
+            filterText = ""
+            refresh(selecting: destination.file.map { [$0] } ?? [])
+        } else {
+            if let file = destination.file { folderHistory[folder] = file }
+            loadFolder(url: folder, sidebarManager: nil)
+        }
+
+        if let missing = destination.missing {
+            showNotification("⚠️ No existe “\(missing)”. Abierto hasta \(folder.path)")
+        }
+    }
+
+    // MARK: - Actualización automática
+
+    /// Activa la vigilancia solo mientras el panel está en pantalla.
+    func setWatching(_ watching: Bool) {
+        guard isWatching != watching else { return }
+        isWatching = watching
+        updateWatcher()
+        if watching {
+            if hasLoadedFolder { scheduleAutoRefresh() }
+        } else {
+            autoRefreshTask?.cancel()
+            autoRefreshTask = nil
+        }
+    }
+
+    /// FSEvents no ve lo que cambian otros equipos en un disco de red.
+    func refreshIfRemote() {
+        guard isWatching, hasLoadedFolder, let url = currentFolderURL, isSMBPath(url) else { return }
+        scheduleAutoRefresh()
+    }
+
+    private func updateWatcher() {
+        watcher = nil
+        guard isWatching, let url = currentFolderURL else { return }
+        watcher = FolderWatcher(url: url) { [weak self] in
+            MainActor.assumeIsolated { self?.scheduleAutoRefresh() }
+        }
+    }
+
+    /// Agrupa ráfagas de cambios y nunca cancela una carga en curso: con escrituras continuas
+    /// (render, copia grande) la carpeta jamás terminaría de cargar.
+    private func scheduleAutoRefresh() {
+        needsAutoRefresh = true
+        guard autoRefreshTask == nil else { return }
+        autoRefreshTask = Task { [weak self] in
+            while let self, self.needsAutoRefresh {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                // Durante una operación propia hay nombres temporales a medias
+                while self.fileOperation.isActive && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                await self.loadTask?.value
+                if Task.isCancelled { return }
+                self.needsAutoRefresh = false
+                if let url = self.currentFolderURL {
+                    if self.isSMBPath(url) {
+                        guard await self.checkSMBConnectivity(url) else { continue }
+                        if Task.isCancelled { return }
+                    }
+                    if self.currentFolderURL == url && self.hasLoadedFolder {
+                        self.performLoadFolder(url: url, sidebarManager: nil, pushToHistory: false, isReload: true, isQuiet: true)
+                        await self.loadTask?.value
+                    }
+                }
+                if Task.isCancelled { return }
+            }
+            self?.autoRefreshTask = nil
+        }
+    }
+
+    /// Publica el resultado de listar una carpeta, conservando la selección siempre que sea posible.
+    private func applyLoadedItems(_ items: [FileItem], otherCount: Int) {
+        let isFirstLoad = !hasLoadedFolder
+        let requested = Set(pendingSelection.map { $0.standardizedFileURL.path })
+        hasLoadedFolder = true
+        pendingSelection = []
+        if otherFileCount != otherCount { otherFileCount = otherCount }
+        if !isFirstLoad && requested.isEmpty && items == allFolderContents { return }
+
+        let oldContents = folderContents
+        let oldActive = activeItemURL
+        let oldSelection = selectedItemURLs
+
+        allFolderContents = items
+        updateFilteredFolderContents()
+
+        func path(_ url: URL) -> String { url.standardizedFileURL.path }
+        let visible = Dictionary(folderContents.map { (path($0.url), $0.url) }, uniquingKeysWith: { first, _ in first })
+
+        let matches = requested.isEmpty ? [] : folderContents.map(\.url).filter { requested.contains(path($0)) }
+        var newActive: URL?
+        var newSelection: Set<URL>
+        if let first = matches.first {
+            newActive = first
+            newSelection = Set(matches)
+            selectionAnchorURL = nil
+        } else {
+            newSelection = Set(oldSelection.compactMap { visible[path($0)] })
+            if let oldActive {
+                newActive = visible[path(oldActive)]
+                if newActive == nil {
+                    // El elemento activo desapareció: pasa al vecino más cercano que siga ahí.
+                    let index = oldContents.firstIndex(where: { path($0.url) == path(oldActive) }) ?? 0
+                    let after = oldContents.dropFirst(index).lazy.compactMap { visible[path($0.url)] }.first
+                    let before = oldContents.prefix(index).reversed().lazy.compactMap { visible[path($0.url)] }.first
+                    newActive = after ?? before ?? folderContents.first?.url
+                    if newSelection.isEmpty, let newActive { newSelection = [newActive] }
+                } else if isFirstLoad && newSelection.isEmpty, let newActive {
+                    newSelection = [newActive]
+                }
+            } else if isFirstLoad, let first = folderContents.first?.url {
+                newActive = first
+                newSelection = [first]
+            }
+        }
+        if selectedItemURLs != newSelection { selectedItemURLs = newSelection }
+        if activeItemURL != newActive { activeItemURL = newActive }
+        keepsScrollPosition = !isFirstLoad && matches.isEmpty && newActive == oldActive
+
+        if let fullScreen = fullScreenImageURL, visible[path(fullScreen)] == nil,
+           !items.contains(where: { path($0.url) == path(fullScreen) }) {
+            fullScreenImageURL = mediaItems.first(where: { $0.url == newActive })?.url
+        }
+
+        let oldItem = oldContents.first(where: { $0.url == newActive })
+        let newItem = folderContents.first(where: { $0.url == newActive })
+        if isFirstLoad || oldItem != newItem { updateMetadata(for: newActive) }
+    }
+
+    private func performLoadFolder(url: URL, sidebarManager: SidebarManager?, pushToHistory: Bool, isReload: Bool = false, isQuiet: Bool = false) {
         if !isReload {
             // Registrar la visita usando el manager pasado o la referencia guardada,
             // para que TODA navegación (doble-clic, Enter, subir a padre) cuente.
@@ -1792,12 +2055,16 @@ class BrowserSession: ObservableObject {
 
             // Update navigation history for back/forward.
             // Skipped when called from goBack/goForward since they manage the index themselves.
-            if pushToHistory {
+            let isSameEntry = navigationHistory.indices.contains(navigationIndex) && navigationHistory[navigationIndex] == url
+            if pushToHistory && !isSameEntry {
                 navigationHistory = Array(navigationHistory.prefix(navigationIndex + 1))
                 navigationHistory.append(url)
                 navigationIndex = navigationHistory.count - 1
             }
 
+            self.hasLoadedFolder = false
+            self.typedPrefix = ""
+            self.pendingSelection = []
             self.currentFolderURL = url
             self.filterText = ""
             self.isFilterBarPresented = false
@@ -1822,7 +2089,7 @@ class BrowserSession: ObservableObject {
         thumbnailLoader.maxTasks = isLocalFolder ? 24 : 6
 
         let showAllFilesLocal = self.showAllFiles
-        loadTask = Task.detached(priority: .userInitiated) { [weak self, isLocalFolder, showAllFilesLocal, isReload] in
+        loadTask = Task.detached(priority: .userInitiated) { [weak self, isLocalFolder, showAllFilesLocal, isReload, isQuiet] in
             guard let self else { return }
 
             let keys: [URLResourceKey] = [.isDirectoryKey, .creationDateKey, .contentModificationDateKey, .fileSizeKey, .volumeIsLocalKey, .tagNamesKey]
@@ -1841,7 +2108,7 @@ class BrowserSession: ObservableObject {
                         self.allFolderContents = []
                         self.folderContents = []
                     }
-                    self.showNotification("⏱️ Folder load timed out")
+                    if !isQuiet { self.showNotification("⏱️ Folder load timed out") }
                 }
                 return
             }
@@ -1888,7 +2155,7 @@ class BrowserSession: ObservableObject {
 
                 if !isDirectory {
                     let ext = fileURL.pathExtension.lowercased()
-                    if imageExtensions.contains(ext) {
+                    if imageExtensions.contains(ext) || FileItem.videoExtensions.contains(ext) {
                         batch.append(FileItem(url: fileURL, name: fileName, isDirectory: false, creationDate: fileDate, modificationDate: modDate, fileSize: fileSize, isLocal: isLocal, tagColor: tagColor))
                     } else {
                         if showAllFilesLocal {
@@ -1915,8 +2182,14 @@ class BrowserSession: ObservableObject {
                         let countSnapshot = otherCountLocal
                         await MainActor.run {
                             guard self.currentFolderURL == url else { return }
+                            // El elemento recordado puede venir en un lote posterior: no lo pierdas.
+                            let (active, selection) = (self.activeItemURL, self.selectedItemURLs)
                             self.allFolderContents = snapshot
                             self.updateFilteredFolderContents()
+                            if active != nil {
+                                self.activeItemURL = active
+                                self.selectedItemURLs = selection
+                            }
                             self.otherFileCount = countSnapshot
                             if self.activeItemURL == nil {
                                 if let u = self.folderContents.first?.url { self.activeItemURL = u; self.selectedItemURLs = [u] }
@@ -1936,63 +2209,15 @@ class BrowserSession: ObservableObject {
                 if Task.isCancelled { return }
 
                 await MainActor.run {
-                    guard self.currentFolderURL == url else { return }
-
-                    let existingPaths = Set(sortedItems.map { $0.url.standardizedFileURL.path })
-                    if let currentActive = self.activeItemURL {
-                        let activePath = currentActive.standardizedFileURL.path
-                        if !existingPaths.contains(activePath) {
-                            // The active item was deleted externally. Find where it was in old contents.
-                            let oldIndex = self.folderContents.firstIndex(where: { $0.url.standardizedFileURL.path == activePath })
-                            self.allFolderContents = sortedItems
-                            self.updateFilteredFolderContents()
-                            self.otherFileCount = otherCountLocal
-
-                            if let oldIdx = oldIndex, !self.folderContents.isEmpty {
-                                let newIndex = min(oldIdx, self.folderContents.count - 1)
-                                let nextURL = self.folderContents[newIndex].url
-                                self.activeItemURL = nextURL
-                                self.selectedItemURLs = [nextURL]
-                            } else {
-                                self.activeItemURL = self.folderContents.first?.url
-                                if let first = self.activeItemURL {
-                                    self.selectedItemURLs = [first]
-                                } else {
-                                    self.selectedItemURLs = []
-                                }
-                            }
-                        } else {
-                            self.allFolderContents = sortedItems
-                            self.updateFilteredFolderContents()
-                            self.otherFileCount = otherCountLocal
-                            self.selectedItemURLs = self.selectedItemURLs.filter { existingPaths.contains($0.standardizedFileURL.path) }
-                            if self.selectedItemURLs.isEmpty {
-                                self.selectedItemURLs = [currentActive]
-                            }
-                        }
-                    } else {
-                        self.allFolderContents = sortedItems
-                        self.updateFilteredFolderContents()
-                        self.otherFileCount = otherCountLocal
-                        if let u = self.folderContents.first?.url {
-                            self.activeItemURL = u
-                            self.selectedItemURLs = [u]
-                        }
-                    }
-
-                    if let fs = self.fullScreenImageURL, !existingPaths.contains(fs.standardizedFileURL.path) {
-                        self.fullScreenImageURL = self.activeItemURL
-                    }
-
-                    if let active = self.activeItemURL {
-                        self.updateMetadata(for: active)
-                    } else {
-                        self.metadataString = ""
-                    }
+                    guard !Task.isCancelled, self.currentFolderURL == url else { return }
+                    self.applyLoadedItems(sortedItems, otherCount: otherCountLocal)
                 }
 
+                // En una actualización automática cada celda visible pide su propia miniatura.
+                if isQuiet { return }
+
                 // Pre-generación inteligente: Fase 1 (visibles) + Fase 2 (rest)
-                let itemsToPreload = sortedItems.filter { !$0.isDirectory && $0.isImage }
+                let itemsToPreload = sortedItems.filter { !$0.isDirectory && $0.isMedia }
                 let visibleCount = 40
                 let (visibleItems, restItems) = (
                     Array(itemsToPreload.prefix(visibleCount)),
@@ -2031,13 +2256,7 @@ class BrowserSession: ObservableObject {
             } else {
                 await MainActor.run {
                     guard self.currentFolderURL == url else { return }
-                    self.allFolderContents = []
-                    self.folderContents = []
-                    self.otherFileCount = otherCountLocal
-                    self.activeItemURL = nil
-                    self.selectedItemURLs = []
-                    self.fullScreenImageURL = nil
-                    self.metadataString = ""
+                    self.applyLoadedItems([], otherCount: otherCountLocal)
                 }
             }
         }
@@ -2079,7 +2298,6 @@ class BrowserSession: ObservableObject {
         // 3. Clear selections & temp states
         selectedItemURLs.removeAll()
         selectionAnchorURL = nil
-        selectionAnchorIndex = nil
         selectionBaseURLs.removeAll()
 
         // 4. Clear compare mode
@@ -2176,7 +2394,7 @@ class BrowserSession: ObservableObject {
                 // Realizar movimiento de forma sincrónica en el background thread
                 do {
                     let fm = FileManager.default
-                    var successfullyMoved: Set<URL> = []
+                    var movedItems: [MovedItem] = []
 
                     for sourceURL in imageURLs {
                         let ext = sourceURL.pathExtension.lowercased()
@@ -2185,10 +2403,10 @@ class BrowserSession: ObservableObject {
                         if isJpeg {
                             do {
                                 let companionSource = self.findCompanionCR2(for: sourceURL)
-                                _ = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: partFolderURL, isCopy: false)
-                                successfullyMoved.insert(sourceURL)
-                                if let cr2Source = companionSource {
-                                    successfullyMoved.insert(cr2Source)
+                                let (destJpeg, destRaw) = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: partFolderURL, isCopy: false)
+                                movedItems.append(MovedItem(from: sourceURL, to: destJpeg))
+                                if let companionSource, let destRaw {
+                                    movedItems.append(MovedItem(from: companionSource, to: destRaw))
                                 }
                             } catch {
                                 print("Error moving JPEG pair \(sourceURL.lastPathComponent): \(error)")
@@ -2208,7 +2426,7 @@ class BrowserSession: ObservableObject {
 
                             do {
                                 try fm.moveItem(at: sourceURL, to: finalURL)
-                                successfullyMoved.insert(sourceURL)
+                                movedItems.append(MovedItem(from: sourceURL, to: finalURL))
                             } catch {
                                 print("Error moving file \(sourceURL.lastPathComponent): \(error)")
                             }
@@ -2219,9 +2437,10 @@ class BrowserSession: ObservableObject {
                         }
                     }
 
-                    if !successfullyMoved.isEmpty {
+                    if !movedItems.isEmpty {
+                        let items = movedItems
                         DispatchQueue.main.async { [weak self] in
-                            self?.recordOperation(.move(sources: Array(successfullyMoved), destination: partFolderURL))
+                            self?.recordOperation(.move(items: items))
                         }
                     }
                 } catch {
@@ -2237,7 +2456,7 @@ class BrowserSession: ObservableObject {
             }
 
             DispatchQueue.main.async { [weak self] in
-                self?.loadFolder(url: folderURL, sidebarManager: nil)
+                self?.refresh()
                 self?.fileOperation.reset()
             }
         }
@@ -2280,14 +2499,22 @@ class BrowserSession: ObservableObject {
                 tagColor: existing.tagColor
             )
             updateFilteredFolderContents()
-        } else if let currentFolder = currentFolderURL {
-            loadFolder(url: currentFolder, sidebarManager: nil, pushToHistory: false)
+        } else {
+            refresh()
         }
     }
 
     private func recordOperation(_ operation: FileOperationType) {
         undoHistory.append(UndoableAction(operation: operation, timestamp: Date()))
         canUndo = !undoHistory.isEmpty
+    }
+
+    /// Registra un archivo que creó el visor (fotograma, tramo de video) para poder deshacerlo.
+    func didCreateFile(_ url: URL) {
+        recordOperation(.copy(destinations: [url]))
+        if currentFolderURL?.standardizedFileURL.path == url.deletingLastPathComponent().standardizedFileURL.path {
+            reloadCurrentFolder()
+        }
     }
 
     func undoLastAction() {
@@ -2301,144 +2528,56 @@ class BrowserSession: ObservableObject {
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             switch action.operation {
-            case .move(let sources, let destination):
-                do {
-                    let fm = FileManager.default
-                    let originFolder = sources.first?.deletingLastPathComponent()
-
-                    // Move ALL files back to their original locations
-                    for source in sources {
-                        let movedFileURL = destination.appendingPathComponent(source.lastPathComponent)
-                        if fm.fileExists(atPath: movedFileURL.path) {
-                            try fm.moveItem(at: movedFileURL, to: source)
-                        }
-
-                        // If this is a JPEG, check for associated RAW and move it back too
-                        let ext = source.pathExtension.lowercased()
-                        if ext == "jpg" || ext == "jpeg" {
-                            let baseName = source.deletingPathExtension().lastPathComponent
-                            for rawExt in Self.supportedRawExtensions {
-                                let rawSourceURL = source.deletingLastPathComponent().appendingPathComponent("\(baseName).\(rawExt)")
-                                let rawMovedURL = destination.appendingPathComponent("\(baseName).\(rawExt)")
-
-                                if fm.fileExists(atPath: rawMovedURL.path) {
-                                    do {
-                                        try fm.moveItem(at: rawMovedURL, to: rawSourceURL)
-                                    } catch {
-                                        print("Warning: Could not undo RAW file move: \(error)")
-                                    }
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    DispatchQueue.main.async {
-                        self?.showNotification("✅ Undo: \(action.actionDescription)")
-                        // Reload BOTH origin and destination folders to reflect the move
-                        if let originFolder = originFolder {
-                            self?.loadFolder(url: originFolder, sidebarManager: nil)
-                        }
-                        if let currentFolder = self?.currentFolderURL, currentFolder != originFolder {
-                            self?.loadFolder(url: currentFolder, sidebarManager: nil)
-                        }
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self?.showNotification("❌ Could not undo move")
+            case .move(let items):
+                let fm = FileManager.default
+                var failures = 0
+                for item in items {
+                    do {
+                        try fm.moveItem(at: item.to, to: item.from)
+                    } catch {
+                        failures += 1
+                        print("Could not undo move of \(item.to.lastPathComponent): \(error)")
                     }
                 }
+                self?.finishUndo(failures == 0
+                    ? "✅ Undo: \(action.actionDescription)"
+                    : "⚠️ No se pudieron regresar \(failures) de \(items.count) archivos")
 
             case .copy(let destinations):
-                do {
-                    let fm = FileManager.default
-                    // Delete ALL copied files
-                    for destination in destinations {
-                        if fm.fileExists(atPath: destination.path) {
-                            try fm.removeItem(at: destination)
-                        }
-
-                        // If this is a JPEG, check for associated RAW and delete it too
-                        let ext = destination.pathExtension.lowercased()
-                        if ext == "jpg" || ext == "jpeg" {
-                            let baseName = destination.deletingPathExtension().lastPathComponent
-                            for rawExt in Self.supportedRawExtensions {
-                                let rawURL = destination.deletingLastPathComponent().appendingPathComponent("\(baseName).\(rawExt)")
-
-                                if fm.fileExists(atPath: rawURL.path) {
-                                    do {
-                                        try fm.removeItem(at: rawURL)
-                                    } catch {
-                                        print("Warning: Could not undo RAW file deletion: \(error)")
-                                    }
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    DispatchQueue.main.async {
-                        self?.showNotification("✅ Undo: \(action.actionDescription)")
-                        if let currentFolder = self?.currentFolderURL {
-                            self?.loadFolder(url: currentFolder, sidebarManager: nil)
-                        }
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self?.showNotification("❌ Could not undo copy")
+                // Solo las copias creadas por la app, y a la Papelera: nunca borrado permanente.
+                let fm = FileManager.default
+                var failures = 0
+                for destination in destinations where fm.fileExists(atPath: destination.path) {
+                    do {
+                        try fm.trashItem(at: destination, resultingItemURL: nil)
+                    } catch {
+                        failures += 1
+                        print("Could not trash copy \(destination.lastPathComponent): \(error)")
                     }
                 }
+                self?.finishUndo(failures == 0
+                    ? "✅ Undo: \(action.actionDescription)"
+                    : "⚠️ No se pudieron enviar \(failures) copias a la papelera")
 
-            case .rename(let source, let oldName):
+            case .rename(let from, let to):
                 do {
-                    let fm = FileManager.default
-                    let parent = source.deletingLastPathComponent()
-                    let oldURL = parent.appendingPathComponent(oldName)
-                    try fm.moveItem(at: source, to: oldURL)
-
-                    // If this is a JPEG, check for associated RAW and rename it back too
-                    let ext = oldName.components(separatedBy: ".").last?.lowercased() ?? ""
-                    if ext == "jpg" || ext == "jpeg" {
-                        let oldBaseName = (oldName as NSString).deletingPathExtension
-                        let newBaseName = source.deletingPathExtension().lastPathComponent
-                        for rawExt in Self.supportedRawExtensions {
-                            let rawCurrentURL = parent.appendingPathComponent("\(newBaseName).\(rawExt)")
-                            let rawOldURL = parent.appendingPathComponent("\(oldBaseName).\(rawExt)")
-
-                            if fm.fileExists(atPath: rawCurrentURL.path) {
-                                do {
-                                    try fm.moveItem(at: rawCurrentURL, to: rawOldURL)
-                                } catch {
-                                    print("Warning: Could not undo RAW file rename: \(error)")
-                                }
-                                break
-                            }
-                        }
-                    }
-
-                    DispatchQueue.main.async {
-                        self?.showNotification("✅ Undo: Restored '\(oldName)'")
-                        if let currentFolder = self?.currentFolderURL {
-                            self?.loadFolder(url: currentFolder, sidebarManager: nil)
-                        }
-                    }
+                    try FileManager.default.moveItem(at: to, to: from)
+                    self?.finishUndo("✅ Undo: Restored '\(from.lastPathComponent)'")
                 } catch {
-                    DispatchQueue.main.async {
-                        self?.showNotification("❌ Could not undo rename")
-                    }
+                    self?.finishUndo("❌ Could not undo rename")
                 }
 
             case .createFolder(let folderURL):
-                do {
-                    try FileManager.default.removeItem(at: folderURL)
-                    DispatchQueue.main.async {
-                        self?.showNotification("✅ Undo: Deleted folder")
-                        if let currentFolder = self?.currentFolderURL {
-                            self?.loadFolder(url: currentFolder, sidebarManager: nil)
-                        }
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self?.showNotification("❌ Folder not empty, cannot undo")
-                    }
+                let fm = FileManager.default
+                let contents = try? fm.contentsOfDirectory(atPath: folderURL.path)
+                if contents == [".DS_Store"] {
+                    try? fm.removeItem(at: folderURL.appendingPathComponent(".DS_Store"))
+                }
+                // rmdir solo elimina carpetas vacías; FileManager.removeItem borraría el contenido.
+                if rmdir(folderURL.path) == 0 {
+                    self?.finishUndo("✅ Undo: Deleted folder")
+                } else {
+                    self?.finishUndo("❌ Folder not empty, cannot undo")
                 }
 
             case .delete:
@@ -2459,9 +2598,7 @@ class BrowserSession: ObservableObject {
                     DispatchQueue.main.async {
                         ThumbnailCache.shared.remove(for: target)
                         self?.showNotification("✅ Undo: Restored '\(target.lastPathComponent)'")
-                        if let currentFolder = self?.currentFolderURL {
-                            self?.loadFolder(url: currentFolder, sidebarManager: nil)
-                        }
+                        self?.refresh()
                     }
                 } catch {
                     DispatchQueue.main.async {
@@ -2472,13 +2609,38 @@ class BrowserSession: ObservableObject {
         }
     }
 
+    /// Cierra un undo ya aplicado en disco: avisa y recarga sin cambiar de carpeta.
+    nonisolated private func finishUndo(_ message: String) {
+        DispatchQueue.main.async {
+            self.showNotification(message)
+            self.reloadCurrentFolder()
+            self.completedUndoCount += 1
+        }
+    }
+
     // MARK: - Range Selection (Shift+Arrow with deselection)
 
     func updateSelectionAnchor(_ url: URL) {
         self.selectionAnchorURL = url
-        self.selectionAnchorIndex = self.folderContents.firstIndex(where: { $0.url == url })
         // Capture the current selection as the base for upcoming Shift+Arrow extensions.
         self.selectionBaseURLs = self.selectedItemURLs
+    }
+
+    /// Selecciona desde el ancla hasta `url` (⇧ clic y ⇧ flechas). El ancla no se mueve,
+    /// así que un rango posterior más corto deselecciona lo que queda fuera.
+    func extendSelection(to url: URL, from origin: URL? = nil) {
+        guard let newIndex = folderContents.firstIndex(where: { $0.url == url }) else { return }
+
+        // El ancla deja de valer si la selección cambió por otra vía (letra, ⌘↑, recuadro, recarga).
+        if selectionAnchorIndex == nil || !selectedItemURLs.contains(selectionAnchorURL!) {
+            updateSelectionAnchor(origin ?? activeItemURL ?? url)
+        }
+        // base ∪ range: contracting the range deselects items outside it,
+        // while preserving ⌘-click selections captured in the base.
+        let visible = Set(folderContents.map(\.url))
+        let range = computeSelectionRange(from: selectionAnchorIndex ?? newIndex, to: newIndex)
+        selectedItemURLs = selectionBaseURLs.intersection(visible).union(range)
+        activeItemURL = url
     }
 
     func computeSelectionRange(from anchorIndex: Int, to newIndex: Int) -> Set<URL> {

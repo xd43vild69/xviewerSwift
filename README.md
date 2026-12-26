@@ -89,6 +89,10 @@ It competes with fast viewers like ApolloOne and FastRawViewer, but differentiat
 | Context Menu | `Cmd + /` |
 | Rename Item | `F2` |
 | Filter (Toggle) | `F3` |
+| Filter (Open / Focus) | `Cmd + F` |
+| Duplicate Selection | `Cmd + D` |
+| File Properties | `Cmd + I` |
+| Copy Instead of Move | Hold `Option` while dropping |
 | Create New Folder | `Cmd + Shift + N` |
 | Mount SMB Server | `Cmd + K` |
 
@@ -98,12 +102,13 @@ It competes with fast viewers like ApolloOne and FastRawViewer, but differentiat
 | Navigate Grid | `Arrow Keys` |
 | Multi-Select | `Shift + Arrow Keys` |
 | Open Selected Folder/Image | `Enter` / `Space` / `Cmd + Down` |
+| Go to Path (opens the deepest existing folder) | `Cmd + Shift + G` |
 | Navigate Up Folder | `Cmd + Up` |
-| Navigate Back | `Cmd + Left` (Grid view only) |
-| Navigate Forward | `Cmd + Right` (Grid view only) |
-| Jump to First Item | `Cmd + [` or `Cmd + Shift + Up` |
-| Jump to Last Item | `Cmd + ]` or `Cmd + Shift + Down` |
-| Jump to Item (by Letter) | `Letter Key (A-Z, 0-9)` |
+| Navigate Back | `Cmd + [` or `Cmd + Left` (Grid view only) |
+| Navigate Forward | `Cmd + ]` or `Cmd + Right` (Grid view only) |
+| Jump to First Item | `Cmd + Shift + Up` |
+| Jump to Last Item | `Cmd + Shift + Down` |
+| Jump to Item (by Name) | Type the start of the name |
 
 ### Split View
 | Action | Shortcut |
@@ -131,6 +136,23 @@ It competes with fast viewers like ApolloOne and FastRawViewer, but differentiat
 | Reset Rotation | `Delete` |
 | Cycle Background Color | `Cmd + 1` |
 | Crop & Straighten | `C` |
+
+### Video (in the full-screen viewer)
+Exported ranges and frames are saved next to the original, which is never modified. `Cmd + Z` in the grid moves them to the Trash. Image adjustments are not applied to exports.
+
+| Action | Shortcut |
+|--------|----------|
+| Play / Pause | `Space` |
+| Reverse / Pause / Forward (repeat J or L for more speed) | `J / K / L` |
+| Mark In / Out | `I / O` |
+| Clear Marks | `X` |
+| Export Marked Range (Lossless) | `E` |
+| Export Marked Range (Re-encoded) | `Shift + E` |
+| Save Frame as PNG | `F` |
+| Copy Frame | `Cmd + C` |
+| Previous / Next Frame | `, / .` |
+| Skip 2 Seconds | `Shift + Left / Right` |
+| Speed / Mute / Image Adjustments | `S / M / A` |
 
 ### Crop Editor (press `C` in the full-screen viewer)
 Drag the 8 handles to set the crop, use the slider (or the arrow keys) to straighten the image, and press `Enter` to **overwrite the original**. The original is backed up automatically, so `Cmd + Z` in the grid restores it. Animated GIFs are not supported.

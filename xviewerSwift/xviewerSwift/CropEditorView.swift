@@ -182,7 +182,7 @@ struct CropEditorView: View {
     @State private var dragStartCrop: CGRect = .zero
     @State private var isSaving = false
     @State private var errorMessage: String?
-    @State private var keyMonitor: Any?
+    @State private var keyMonitor = EventMonitor()
     @State private var fullPixelWidth: CGFloat?
 
     private let barHeight: CGFloat = 96
@@ -276,8 +276,7 @@ struct CropEditorView: View {
             installKeyMonitor()
         }
         .onDisappear {
-            if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
-            keyMonitor = nil
+            keyMonitor.remove()
             NSCursor.arrow.set()
         }
     }
@@ -583,7 +582,7 @@ struct CropEditorView: View {
     // MARK: Teclado
 
     private func installKeyMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        keyMonitor.install(.keyDown) { event in
             guard !isSaving else { return event }
             let flags = event.modifierFlags
             let command = flags.contains(.command)

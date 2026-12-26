@@ -49,7 +49,7 @@ All file operations use security-scoped URLs. The pattern is always: `startAcces
 
 ### Image Formats
 
-Only `jpg`, `jpeg`, `png`, `gif`, `heic`, `webp` are shown as image items. Other file types are counted in `otherFileCount` but not displayed. Non-image files do not get thumbnail slots in the grid.
+`jpg`, `jpeg`, `png`, `gif`, `heic`, `webp` are image items; `mp4`, `m4v`, `mov` are video items (`FileItem.videoExtensions`), played in the full-screen viewer by `VideoPlayerView`. Other file types are counted in `otherFileCount` but not displayed. `imageItems` is images only (compare, partitioning); `mediaItems` (images + videos) drives full-screen navigation.
 
 ### External App Integration
 

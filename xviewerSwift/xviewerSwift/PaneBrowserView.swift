@@ -8,14 +8,18 @@ struct PaneBrowserView: View {
     var otherPaneSelectedImageCount: Int = 0
     var crossPaneCompareAction: (() -> Void)? = nil
     var onActivatePane: (() -> Void)? = nil
-    var onDropFiles: (([URL]) -> Void)? = nil
+    /// Recibe lo soltado y la carpeta destino (una celda de carpeta o la carpeta del panel).
+    var onDropFiles: (([NSItemProvider], URL) -> Void)? = nil
     @State private var scrollDebounceTask: Task<Void, Never>?
     @State private var isDropTargeted: Bool = false
+    /// Local al panel: en la sesión, cada paso del scroll redibujaba la ventana entera.
+    @State private var isScrolling = false
 
     var body: some View {
 
         GeometryReader { geometry in
-            let columns = GridLayout.columnCount(for: geometry.size.width)
+            let isList = session.viewMode == .list
+            let columns = isList ? 1 : GridLayout.columnCount(for: geometry.size.width)
             let bookmarkedURLs = Set(sidebarManager.bookmarks.map(\.url))
             let selectedImageCount: Int = {
                 guard !session.selectedItemURLs.isEmpty else { return 0 }
@@ -27,7 +31,7 @@ struct PaneBrowserView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 100)), count: columns), spacing: GridLayout.spacing) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 100)), count: columns), spacing: GridLayout.rowSpacing(isList: isList)) {
                         ForEach(session.folderContents) { item in
                             GridItemCell(
                                 item: item,
@@ -81,9 +85,11 @@ struct PaneBrowserView: View {
                                     }
                                 },
                                 isSingleSelection: session.selectedItemURLs.count == 1 && session.selectedItemURLs.contains(item.url),
-                                performDropAction: { destinationURL in
-                                    let urlsToMove = Array(session.selectedItemURLs)
-                                    session.moveFiles(urls: urlsToMove, to: destinationURL)
+                                performDropAction: { providers, destinationURL in
+                                    onDropFiles?(providers, destinationURL)
+                                },
+                                onDragStart: { url in
+                                    InternalDrag.shared.begin(origin: url, session: session)
                                 },
                                 updateSelectionAnchorAction: { url in
                                     session.updateSelectionAnchor(url)
@@ -116,7 +122,9 @@ struct PaneBrowserView: View {
                                         sidebarSelection = nil
                                         session.loadFolder(url: url, sidebarManager: sidebarManager)
                                     }
-                                }
+                                },
+                                isListRow: isList,
+                                rowWidth: geometry.size.width
                             )
                             .id(item.url)
                         }
@@ -131,17 +139,17 @@ struct PaneBrowserView: View {
                                 }
                                 .onChange(of: geo.frame(in: .named("GridSpace")).minY) { _, minY in
                                     GridScrollOffset.contentMinY = minY
-                                    session.isScrolling = true
+                                    if !isScrolling { isScrolling = true }
                                     scrollDebounceTask?.cancel()
                                     scrollDebounceTask = Task { @MainActor in
                                         try? await Task.sleep(nanoseconds: 150_000_000)
                                         guard !Task.isCancelled else { return }
-                                        session.isScrolling = false
+                                        isScrolling = false
                                     }
                                 }
                         }
                     )
-                    .environment(\.isScrolling, session.isScrolling)
+                    .environment(\.isScrolling, isScrolling)
                 }
                 .coordinateSpace(name: "GridSpace")
                 .rubberBandSelection(
@@ -149,7 +157,8 @@ struct PaneBrowserView: View {
                     activeItemURL: $session.activeItemURL,
                     folderContents: session.folderContents,
                     columns: columns,
-                    viewportWidth: geometry.size.width
+                    viewportWidth: geometry.size.width,
+                    isList: isList
                 )
                 .onChange(of: session.activeItemURL) { oldURL, newURL in
                     if let url = newURL {
@@ -157,7 +166,7 @@ struct PaneBrowserView: View {
                     }
                 }
                 .onChange(of: session.folderContents) { _, newContents in
-                    if !newContents.isEmpty, let url = session.activeItemURL {
+                    if !session.keepsScrollPosition, !newContents.isEmpty, let url = session.activeItemURL {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             proxy.scrollTo(url)
                         }
@@ -169,6 +178,24 @@ struct PaneBrowserView: View {
             }
             .onChange(of: session.currentSortOrder) { oldOrder, newOrder in
                 session.updateFilteredFolderContents()
+            }
+        }
+        .overlay {
+            // Evita borrar una carpeta creyendo que está vacía
+            if session.folderContents.isEmpty && session.filterText.isEmpty
+                && !session.showAllFiles && session.otherFileCount > 0 {
+                VStack(spacing: 10) {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 32))
+                    Text(session.otherFileCount == 1
+                         ? "Esta carpeta no está vacía: hay 1 archivo oculto"
+                         : "Esta carpeta no está vacía: hay \(session.otherFileCount) archivos ocultos")
+                    Button("Mostrar todos") {
+                        session.showAllFiles = true
+                        session.reloadCurrentFolder(sidebarManager: sidebarManager)
+                    }
+                }
+                .foregroundColor(.secondary)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -184,24 +211,16 @@ struct PaneBrowserView: View {
             session.activeItemURL = nil
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            onActivatePane?()
-            let group = DispatchGroup()
-            var droppedURLs: [URL] = []
-            for provider in providers {
-                group.enter()
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    if let url = url {
-                        droppedURLs.append(url)
-                    }
-                    group.leave()
-                }
-            }
-            group.notify(queue: .main) {
-                onDropFiles?(droppedURLs)
-            }
+            guard let onDropFiles, let folder = session.currentFolderURL else { return false }
+            onDropFiles(providers, folder)
             return true
         }
         .contextMenu {
+            Button { session.viewMode = session.viewMode == .grid ? .list : .grid } label: {
+                Label(session.viewMode == .grid ? "View as List" : "View as Grid",
+                      systemImage: session.viewMode == .grid ? "list.bullet" : "square.grid.2x2")
+            }
+            Divider()
             Button { session.currentSortOrder = .name } label: {
                 Label("Order by name", systemImage: session.currentSortOrder == .name ? "checkmark" : "")
             }
@@ -214,6 +233,11 @@ struct PaneBrowserView: View {
             Divider()
             Button { session.createNewFolder() } label: {
                 Label("New Folder", systemImage: "folder.badge.plus")
+            }
+            if let folder = session.currentFolderURL {
+                Button { TerminalLauncher.open(at: folder) } label: {
+                    Label("Abrir Terminal aquí", systemImage: "terminal")
+                }
             }
             Button { session.promptBulkRename() } label: {
                 Label(session.selectedItemURLs.count > 1 ? "Rename \(session.selectedItemURLs.count) Items..." : "Rename All...", systemImage: "pencil.line")

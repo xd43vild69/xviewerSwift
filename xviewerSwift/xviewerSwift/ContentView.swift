@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 import QuickLookThumbnailing
 import CryptoKit
 import ImageIO
+import AVKit
 import Darwin
 
 // MARK: - Environment Key for Per-Pane ThumbnailLoader
@@ -31,6 +32,16 @@ enum SortOrder: String, CaseIterable {
     case size
 }
 
+enum PaneViewMode: String {
+    case grid
+    case list
+
+    static let defaultsKey = "paneViewMode"
+    static var saved: PaneViewMode {
+        UserDefaults.standard.string(forKey: defaultsKey).flatMap(PaneViewMode.init) ?? .grid
+    }
+}
+
 struct FileItem: Identifiable, Hashable {
     var id: URL { url }
     let url: URL
@@ -47,6 +58,18 @@ struct FileItem: Identifiable, Hashable {
         let ext = url.pathExtension.lowercased()
         return ["jpg", "jpeg", "png", "gif", "heic", "webp"].contains(ext)
     }
+
+    /// Formatos que AVFoundation reproduce de forma nativa.
+    static let videoExtensions: Set<String> = ["mp4", "m4v", "mov"]
+
+    static func isVideoURL(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    var isVideo: Bool { Self.isVideoURL(url) }
+
+    /// Se muestra con miniatura y se abre en el visor a pantalla completa.
+    var isMedia: Bool { isImage || isVideo }
 }
 
 extension String {
@@ -219,6 +242,19 @@ extension ThumbnailCache {
 
             if let cached = ThumbnailCache.shared.get(for: url, modificationDate: item.modificationDate, fileSize: item.fileSize) { return cached }
 
+            if item.isVideo {
+                // CGImageSource no lee video: QuickLook extrae un fotograma
+                let pixelSize: CGFloat = item.isLocal ? CGFloat(ThumbnailCache.localPixelSize) : 80
+                let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: pixelSize, height: pixelSize), scale: 2.0, representationTypes: .thumbnail)
+                guard let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return nil }
+                let img = representation.nsImage
+                ThumbnailCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
+                Task.detached(priority: .background) {
+                    ThumbnailDiskCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
+                }
+                return img
+            }
+
             if item.isLocal {
                 let loadTask = Task.detached(priority: .userInitiated) { () -> NSImage? in
                     guard !Task.isCancelled else { return nil }
@@ -300,7 +336,7 @@ class GIFAnimator {
     }
 
     // Cambio 4: GIF Lazy Evaluation — limitar a primeros 30 frames
-    static func extractFrames(from url: URL, maxFrames: Int = 30) -> [GIFFrame]? {
+    static func extractFrames(from url: URL, maxFrames: Int = 30, isCancelled: () -> Bool = { false }) -> [GIFFrame]? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
 
         let frameCount = CGImageSourceGetCount(source)
@@ -308,7 +344,7 @@ class GIFAnimator {
         var frames: [GIFFrame] = []
 
         for i in 0..<limitedCount {
-            guard !Task.isCancelled else { return nil }  // Cancelación
+            guard !isCancelled() else { return nil }
             guard let cgImage = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
 
             var duration: Double = 0.1 // Default 100ms
@@ -356,6 +392,7 @@ struct FileVersion: Equatable {
 
 struct FileItemView: View {
     let item: FileItem
+    var side: CGFloat = 80
     @State private var thumbnail: NSImage?
     /// Versión del archivo que corresponde a `thumbnail`.
     @State private var loadedVersion: FileVersion?
@@ -381,19 +418,27 @@ struct FileItemView: View {
 
     var body: some View {
         Group {
-            if !item.isImage {
+            if !item.isMedia {
                 Image(nsImage: FileIconCache.shared.icon(forExtension: item.url.pathExtension))
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 80, height: 80)
-                    .cornerRadius(8)
+                    .frame(width: side, height: side)
+                    .cornerRadius(side / 10)
             } else if let thumbnail = thumbnail {
                 Image(nsImage: thumbnail)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 80, height: 80)
+                    .frame(width: side, height: side)
                     .clipped()
-                    .cornerRadius(8)
+                    .cornerRadius(side / 10)
+                    .overlay {
+                        if item.isVideo {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: side * 0.33))
+                                .foregroundColor(.white)
+                                .shadow(radius: 3)
+                        }
+                    }
             } else {
                 Group {
                     if !item.isLocal {
@@ -401,18 +446,18 @@ struct FileItemView: View {
                         Image(nsImage: FileIconCache.shared.icon(forExtension: item.url.pathExtension))
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 80, height: 80)
+                            .frame(width: side, height: side)
                             .opacity(0.5)
                     } else {
                         Color.gray.opacity(0.3)
-                            .frame(width: 80, height: 80)
+                            .frame(width: side, height: side)
                     }
                 }
-                .cornerRadius(8)
+                .cornerRadius(side / 10)
             }
         }
         .task(id: taskID) {
-            guard item.isImage else { return }
+            guard item.isMedia else { return }
             // El archivo cambió en disco (p. ej. un recorte): descarta la miniatura vieja.
             if let loaded = loadedVersion, loaded != taskID.fileVersion {
                 thumbnail = nil
@@ -542,6 +587,7 @@ class ImmersiveWindowController: NSObject, NSWindowDelegate {
         }
         self.window = nil
         win.delegate = nil
+        win.contentView = nil
         win.close()
         let callback = onDismiss
         onDismiss = nil
@@ -549,6 +595,7 @@ class ImmersiveWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        self.window?.contentView = nil
         self.window = nil
         let callback = onDismiss
         onDismiss = nil
@@ -563,13 +610,13 @@ class ZoomState: ObservableObject {
     @Published var totalOffset: CGSize = .zero
     @Published var rotationAngle: Double = 0.0
     
-    private var scrollMonitor: Any?
-    private var keyMonitor: Any?
+    private let scrollMonitor = EventMonitor()
+    private let keyMonitor = EventMonitor()
     /// Se desactiva mientras el editor de recorte está abierto (sus monitors son globales a la app).
     var monitorsEnabled = true
     
-    init() {
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+    func startMonitors() {
+        scrollMonitor.install(.scrollWheel) { [weak self] event in
             guard let self = self, self.monitorsEnabled else { return event }
             if self.totalZoom > 1.0 {
                 DispatchQueue.main.async {
@@ -581,7 +628,7 @@ class ZoomState: ObservableObject {
             return event
         }
         
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor.install(.keyDown) { [weak self] event in
             guard let self = self, self.monitorsEnabled else { return event }
             let isCommandOnly = event.modifierFlags.contains(.command) && !event.modifierFlags.contains(.shift) && !event.modifierFlags.contains(.option) && !event.modifierFlags.contains(.control)
             if isCommandOnly {
@@ -597,13 +644,10 @@ class ZoomState: ObservableObject {
         }
     }
     
-    deinit {
-        if let monitor = scrollMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
-        if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
+    /// Hay que llamarlo al cerrar el visor: con zoom, el monitor consume el scroll de toda la app.
+    func stopMonitors() {
+        scrollMonitor.remove()
+        keyMonitor.remove()
     }
     
     func reset() {
@@ -629,17 +673,27 @@ struct FullScreenImageView: View {
     @State private var nsImage: NSImage?
     @State private var gifFrames: [GIFFrame]?
     @State private var currentFrameIndex: Int = 0
-    @State private var animationTimer: Timer?
+    @State private var gifTicker = GIFTicker()
+    @State private var loader = LatestLoader()
     @State private var isInverted = false
     @State private var isBlackAndWhite = false
     @State private var isFlippedHorizontal = false
     @StateObject private var zoomState = ZoomState()
     @State private var showUI: Bool = true
     @State private var notificationMessage: String? = nil
+    @State private var notificationColor: Color? = nil
     @State private var backgroundColorIndex: Int = 0
     @State private var isCropping: Bool = false
-    @State private var navigationKeyMonitor: Any? = nil
+    @State private var navigationKeyMonitor = EventMonitor()
     @State private var showMetadataOverlay: Bool = false
+    @StateObject private var videoReview = VideoReview()
+    private var videoPlayer: AVPlayer { videoReview.player }
+    @State private var videoAdjustments = VideoAdjustments()
+    @State private var videoSpeed: Float = 1
+    @State private var isVideoMuted = false
+    @State private var showVideoControls = false
+
+    private var isVideo: Bool { FileItem.isVideoURL(url) }
 
     private let backgroundColors: [Color] = [
         Color.black,           // 100% black
@@ -650,7 +704,8 @@ struct FullScreenImageView: View {
     ]
     
     var body: some View {
-        Group {
+        // ZStack y no Group: así onAppear/onDisappear no se repiten al entrar o salir del recorte.
+        ZStack {
             if isCropping, let image = nsImage {
                 CropEditorView(url: url,
                                previewImage: image,
@@ -664,12 +719,13 @@ struct FullScreenImageView: View {
         .zIndex(1)
         .onAppear {
             loadImage(from: url)
+            zoomState.startMonitors()
             installNavigationKeyMonitor()
         }
         .onChange(of: url) { oldURL, newURL in
             isCropping = false
             zoomState.monitorsEnabled = true
-            stopGIFAnimation()
+            gifTicker.stop()
             nsImage = nil
             gifFrames = nil
             currentFrameIndex = 0
@@ -678,12 +734,10 @@ struct FullScreenImageView: View {
             ImmersiveWindowController.shared.ensureKeyWindow()
         }
         .onDisappear {
-            zoomState.monitorsEnabled = true
-            stopGIFAnimation()
-            if let monitor = navigationKeyMonitor {
-                NSEvent.removeMonitor(monitor)
-                navigationKeyMonitor = nil
-            }
+            zoomState.stopMonitors()
+            navigationKeyMonitor.remove()
+            loader.cancel()
+            gifTicker.stop()
         }
     }
 
@@ -691,9 +745,141 @@ struct FullScreenImageView: View {
         ScreenInsets.current(for: ImmersiveWindowController.shared.window)
     }
 
+    private var currentVideoAdjustments: VideoAdjustments {
+        var result = videoAdjustments
+        result.isInverted = isInverted
+        result.isBlackAndWhite = isBlackAndWhite
+        result.isFlippedHorizontal = isFlippedHorizontal
+        result.quarterTurns = (Int((zoomState.rotationAngle / 90).rounded()) % 4 + 4) % 4
+        return result
+    }
+
+    /// El panel edita los ajustes; la inversión es la misma que alterna ⌘I.
+    private var videoAdjustmentsBinding: Binding<VideoAdjustments> {
+        Binding(
+            get: { currentVideoAdjustments },
+            set: { newValue in
+                videoAdjustments = newValue
+                isInverted = newValue.isInverted
+                isBlackAndWhite = newValue.isBlackAndWhite
+                isFlippedHorizontal = newValue.isFlippedHorizontal
+                if newValue.quarterTurns != currentVideoAdjustments.quarterTurns {
+                    zoomState.rotationAngle = Double(newValue.quarterTurns) * 90
+                }
+            }
+        )
+    }
+
+    private func toggleMute() {
+        isVideoMuted.toggle()
+        videoPlayer.isMuted = isVideoMuted
+        showNotification(isVideoMuted ? "🔇 Sin sonido" : "🔊 Con sonido")
+    }
+
+    private func skipVideo(by seconds: Double) {
+        guard let item = videoPlayer.currentItem else { return }
+        var target = max(videoPlayer.currentTime().seconds + seconds, 0)
+        if item.duration.seconds.isFinite {
+            target = min(target, item.duration.seconds)
+        }
+        videoPlayer.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                         toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    // MARK: Revisión de video
+
+    /// J/K/L, marcas y extracción. Devuelve `false` si la tecla no es suya.
+    private func handleVideoReviewKey(_ event: NSEvent, isShift: Bool) -> Bool {
+        let keys: Set<UInt16> = [38, 40, 37, 34, 31, 7, 3, 14]
+        guard keys.contains(event.keyCode) else { return false }
+        // Mantener la tecla no debe acelerar ni crear archivos en cadena
+        guard !event.isARepeat else { return true }
+        switch event.keyCode {
+        case 38: showNotification(videoReview.shuttleBackward()) // J
+        case 40: videoPlayer.pause() // K
+        case 37: showNotification(videoReview.shuttleForward(baseSpeed: videoSpeed)) // L
+        case 34: // I
+            videoReview.markIn()
+            showNotification("Entrada marcada")
+        case 31: // O
+            videoReview.markOut()
+            showNotification("Salida marcada")
+        case 7: // X
+            videoReview.clearMarks()
+            showNotification("Marcas borradas")
+        case 3: saveVideoFrame() // F
+        default: exportVideoRange(reencode: isShift) // E, ⇧E
+        }
+        return true
+    }
+
+    private func saveVideoFrame() {
+        let source = session?.fullScreenImageURL ?? url
+        videoPlayer.pause()
+        Task {
+            do {
+                let file = try await videoReview.saveCurrentFrame(of: source)
+                session?.didCreateFile(file)
+                showNotification("✅ Fotograma guardado: \(file.lastPathComponent)")
+            } catch {
+                print("Error saving frame: \(error)")
+                showNotification("❌ No se pudo guardar el fotograma")
+            }
+        }
+    }
+
+    private func copyVideoFrame() {
+        Task {
+            do {
+                let frame = try await videoReview.currentFrame()
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([NSImage(cgImage: frame.image, size: .zero)])
+                showNotification("Fotograma copiado", color: .green)
+            } catch {
+                showNotification("No se pudo copiar el fotograma", color: .red)
+            }
+        }
+    }
+
+    private func exportVideoRange(reencode: Bool) {
+        guard !videoReview.isExporting else {
+            showNotification("Ya hay una exportación en curso")
+            return
+        }
+        guard videoReview.markedRange != nil else {
+            showNotification("Marca primero el tramo: I entrada, O salida")
+            return
+        }
+        let source = session?.fullScreenImageURL ?? url
+        showNotification("Exportando tramo…")
+        Task {
+            // El visor puede cerrarse antes de terminar: avisa también en la cuadrícula.
+            @MainActor func report(_ message: String) {
+                showNotification(message)
+                session?.showNotification(message)
+            }
+            do {
+                let file = try await videoReview.exportRange(of: source, reencode: reencode)
+                session?.didCreateFile(file)
+                report("✅ Tramo exportado: \(file.lastPathComponent)")
+            } catch {
+                print("Error exporting range: \(error)")
+                report(reencode ? "❌ No se pudo exportar el tramo" : "❌ No se pudo exportar sin recomprimir. Prueba ⇧E")
+            }
+        }
+    }
+
+    private func cycleVideoSpeed() {
+        videoSpeed = videoSpeed == 1 ? 0.75 : (videoSpeed == 0.75 ? 0.5 : 1)
+        showNotification("Velocidad \(videoSpeed == 1 ? "1" : String(videoSpeed))×")
+    }
+
     @ViewBuilder
     private var imageContent: some View {
-        if let frames = gifFrames, !frames.isEmpty {
+        if isVideo {
+            VideoPlayerView(url: url, review: videoReview,
+                            adjustments: currentVideoAdjustments, speed: videoSpeed)
+        } else if let frames = gifFrames, !frames.isEmpty {
             let nsImage = NSImage(cgImage: frames[currentFrameIndex].cgImage, size: .zero)
             let currentFrame = Image(nsImage: nsImage)
             if isInverted && isBlackAndWhite {
@@ -753,8 +939,8 @@ struct FullScreenImageView: View {
                 .onTapGesture { onClose() }
             
             imageContent
-                .scaleEffect(x: isFlippedHorizontal ? -1 : 1, y: 1)
-                .rotationEffect(.degrees(zoomState.rotationAngle), anchor: .center)
+                .scaleEffect(x: isFlippedHorizontal && !isVideo ? -1 : 1, y: 1)
+                .rotationEffect(.degrees(isVideo ? 0 : zoomState.rotationAngle), anchor: .center)
                 .animation(.easeInOut(duration: 0.2), value: zoomState.rotationAngle)
                 .padding(.top, screenInsets.top)
                 .padding(.bottom, screenInsets.bottom)
@@ -798,7 +984,7 @@ struct FullScreenImageView: View {
                             }
                         }
                 )
-                .onTapGesture { onClose() }
+                .gesture(TapGesture().onEnded { onClose() }, including: isVideo ? .subviews : .all)
             
             if showUI {
                 VStack {
@@ -836,7 +1022,7 @@ struct FullScreenImageView: View {
                     Spacer()
                     HStack {
                         Spacer()
-                        if let image = nsImage {
+                        if !isVideo, let image = nsImage {
                             Text("\(Int(image.size.width)) × \(Int(image.size.height))")
                                 .font(.system(size: 14, weight: .medium, design: .monospaced))
                                 .foregroundColor(.white)
@@ -859,6 +1045,29 @@ struct FullScreenImageView: View {
                     .opacity(0)
             }
             
+            if showUI && isVideo {
+                VStack(alignment: .trailing, spacing: 6) {
+                    Spacer()
+                    if showVideoControls {
+                        VideoControlsPanel(adjustments: videoAdjustmentsBinding,
+                                           speed: $videoSpeed,
+                                           isMuted: isVideoMuted,
+                                           toggleMute: { toggleMute() })
+                    }
+                    VideoTransportBar(player: videoPlayer,
+                                      isMuted: isVideoMuted,
+                                      speed: videoSpeed,
+                                      toggleMute: { toggleMute() },
+                                      cycleSpeed: { cycleVideoSpeed() },
+                                      toggleAdjustments: { showVideoControls.toggle() },
+                                      review: videoReview,
+                                      saveFrame: { saveVideoFrame() },
+                                      exportRange: { exportVideoRange(reencode: false) })
+                }
+                .frame(maxWidth: 560)
+                .padding(.bottom, max(screenInsets.bottom - 12, 4))
+            }
+
             Button(action: { showUI.toggle() }) { Text("") }
                 .keyboardShortcut(KeyEquivalent("\t"), modifiers: [])
                 .opacity(0)
@@ -918,7 +1127,7 @@ struct FullScreenImageView: View {
                         Spacer()
                         Text(message)
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.white)
+                            .foregroundColor(notificationColor ?? .white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                             .background(Color.black.opacity(0.75))
@@ -927,7 +1136,7 @@ struct FullScreenImageView: View {
                             .transition(.opacity)
                     }
                 }
-                .padding(.bottom, screenInsets.bottom)
+                .padding(.bottom, screenInsets.bottom + (isVideo ? 28 : 0))
                 .padding(.trailing, screenInsets.trailing)
             }
         }
@@ -940,6 +1149,26 @@ struct FullScreenImageView: View {
                     Label("Move To...", systemImage: "folder")
                 }
                 Divider()
+                if isVideo {
+                    Button { saveVideoFrame() } label: {
+                        Label("Guardar fotograma (F)", systemImage: "camera")
+                    }
+                    Button { copyVideoFrame() } label: {
+                        Label("Copiar fotograma (⌘C)", systemImage: "doc.on.doc")
+                    }
+                    Divider()
+                    Button { videoReview.markIn() } label: { Text("Marcar entrada (I)") }
+                    Button { videoReview.markOut() } label: { Text("Marcar salida (O)") }
+                    if videoReview.hasMarks {
+                        Button { videoReview.clearMarks() } label: { Text("Borrar marcas (X)") }
+                        Button { exportVideoRange(reencode: false) } label: {
+                            Label("Exportar tramo sin recomprimir (E)", systemImage: "scissors")
+                        }
+                        Button { exportVideoRange(reencode: true) } label: { Text("Exportar tramo recomprimido (⇧E)") }
+                    }
+                    Divider()
+                }
+                if !isVideo {
                 Button { session.openWithKrita(url) } label: {
                     Label("Open with Krita", systemImage: "paintpalette")
                 }
@@ -950,6 +1179,7 @@ struct FullScreenImageView: View {
                     Label("Open with Photoshop", systemImage: "wand.and.stars")
                 }
                 Divider()
+                }
                 Button { session.findInFinder(url) } label: {
                     Label("Find in Finder", systemImage: "magnifyingglass")
                 }
@@ -974,6 +1204,7 @@ struct FullScreenImageView: View {
     // MARK: - Modo recorte
 
     private func enterCropMode() {
+        guard !isVideo else { return }
         guard gifFrames == nil else {
             showNotification("⚠️ Animated GIFs cannot be cropped")
             NSSound.beep()
@@ -1003,8 +1234,8 @@ struct FullScreenImageView: View {
     }
 
     private func installNavigationKeyMonitor() {
-        guard navigationKeyMonitor == nil else { return }
-        navigationKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        guard !navigationKeyMonitor.isInstalled else { return }
+        navigationKeyMonitor.install(.keyDown) { event in
             // Si está en modo recorte, dejar que CropEditorView maneje sus propios atajos
             guard !self.isCropping else { return event }
 
@@ -1012,6 +1243,24 @@ struct FullScreenImageView: View {
             let isCommand = flags.contains(.command)
             let isOption = flags.contains(.option)
             let isControl = flags.contains(.control)
+
+            // Video: ⇧←/⇧→ saltan 2 s; , y . avanzan fotograma a fotograma
+            if !isCommand && !isOption && !isControl
+                && FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) {
+                let isShift = flags.contains(.shift)
+                if self.handleVideoReviewKey(event, isShift: isShift) { return nil }
+                switch event.keyCode {
+                case 123 where isShift, 124 where isShift:
+                    self.skipVideo(by: event.keyCode == 123 ? -2 : 2)
+                    return nil
+                case 43, 47: // , y .
+                    self.videoPlayer.pause()
+                    self.videoPlayer.currentItem?.step(byCount: event.keyCode == 43 ? -1 : 1)
+                    return nil
+                default:
+                    break
+                }
+            }
 
             // Navegación con flechas, Escape o 'c' sin modificadores de comando/opción/control
             if !isCommand && !isOption && !isControl {
@@ -1025,11 +1274,33 @@ struct FullScreenImageView: View {
                 case 53: // Escape
                     self.onClose()
                     return nil
+                case 46, 0, 1: // M: sonido, A: ajustes, S: velocidad (solo video)
+                    guard FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) else { break }
+                    if event.keyCode == 46 {
+                        self.toggleMute()
+                    } else if event.keyCode == 0 {
+                        self.showUI = true
+                        self.showVideoControls.toggle()
+                    } else {
+                        self.cycleVideoSpeed()
+                    }
+                    return nil
                 case 8: // Tecla 'c'
                     self.enterCropMode()
                     return nil
-                case 49: // Barra espaciadora
+                case 49: // Barra espaciadora: pausa/reproduce en video, cierra en imagen
+                    if FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) {
+                        if self.videoPlayer.timeControlStatus == .paused {
+                            self.videoPlayer.play()
+                        } else {
+                            self.videoPlayer.pause()
+                        }
+                        return nil
+                    }
                     self.onClose()
+                    return nil
+                case 99: // F3 - Copiar prompt pp13 de ComfyUI
+                    self.copyPP13Prompt()
                     return nil
                 case 122: // F1 - Copiar al otro panel en Split View
                     if let onCopyToOtherPane = self.onCopyToOtherPane {
@@ -1045,6 +1316,21 @@ struct FullScreenImageView: View {
             } else if isCommand && !isOption && !isControl {
                 if event.keyCode == 13 { // ⌘W
                     self.onClose()
+                    return nil
+                }
+                if event.keyCode == 31 { // ⌘O - abrir en Photoshop
+                    let targetURL = self.session?.fullScreenImageURL ?? self.url
+                    if !FileItem.isVideoURL(targetURL) {
+                        self.session?.openWithPhotoshop(targetURL)
+                    }
+                    return nil
+                }
+                if event.keyCode == 8 { // ⌘C - copiar imagen al portapapeles
+                    if FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) {
+                        self.copyVideoFrame()
+                    } else {
+                        self.copyImageToClipboard()
+                    }
                     return nil
                 }
             } else if isOption && !isCommand && !isControl {
@@ -1068,63 +1354,34 @@ struct FullScreenImageView: View {
         }
     }
 
-    private func stopGIFAnimation() {
-        animationTimer?.invalidate()
-        animationTimer = nil
-    }
-
-    private func startGIFAnimation(_ frames: [GIFFrame]) {
-        stopGIFAnimation()
-        guard !frames.isEmpty else { return }
-
-        var frameIndex = 0
-        var accumulatedTime = 0.0
-
-        func scheduleNextFrame() {
-            let currentDuration = frames[frameIndex].duration
-            let nextFrameTime = currentDuration
-
-            animationTimer = Timer.scheduledTimer(withTimeInterval: nextFrameTime, repeats: false) { _ in
-                DispatchQueue.main.async {
-                    frameIndex = (frameIndex + 1) % frames.count
-                    self.currentFrameIndex = frameIndex
-                    scheduleNextFrame()
-                }
-            }
-        }
-
-        scheduleNextFrame()
-    }
-
     private func loadImage(from url: URL) {
-        DispatchQueue.global(qos: .userInteractive).async {
+        loader.cancel()
+        // El video lo carga VideoPlayerView
+        guard !FileItem.isVideoURL(url) else { return }
+        // Downsampling adaptativo a resolución de pantalla (optimiza RAM y latencia sin perder calidad)
+        let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1920, height: 1080)
+        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+
+        loader.load({ isCancelled in
             let isAccessed = url.startAccessingSecurityScopedResource()
             defer { if isAccessed { url.stopAccessingSecurityScopedResource() } }
 
-            if GIFAnimator.isGIF(url), let frames = GIFAnimator.extractFrames(from: url) {
-                DispatchQueue.main.async {
-                    self.gifFrames = frames
-                    self.currentFrameIndex = 0
-                    self.startGIFAnimation(frames)
-                }
-            } else {
-                // Downsampling adaptativo a resolución de pantalla (optimiza RAM y latencia sin perder calidad)
-                let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1920, height: 1080)
-                let scale = NSScreen.main?.backingScaleFactor ?? 2.0
-                var loadedImage = self.downsample(imageAt: url, to: screenSize, scale: scale)
-
-                // Fallback final: si todo falla, cargar imagen completa (raro)
-                if loadedImage == nil {
-                    loadedImage = NSImage(contentsOf: url)
-                }
-
-                if let image = loadedImage {
-                    DispatchQueue.main.async {
-                        self.nsImage = image
-                    }
-                }
+            if GIFAnimator.isGIF(url), let frames = GIFAnimator.extractFrames(from: url, isCancelled: isCancelled) {
+                return .gif(frames)
             }
-        }
+            guard !isCancelled() else { return nil }
+            // Fallback final: si todo falla, cargar imagen completa (raro)
+            return (Self.downsample(imageAt: url, to: screenSize, scale: scale) ?? NSImage(contentsOf: url)).map { .image($0) }
+        }, deliver: { content in
+            switch content {
+            case .image(let image):
+                nsImage = image
+            case .gif(let frames):
+                gifFrames = frames
+                currentFrameIndex = 0
+                gifTicker.start(frames) { currentFrameIndex = $0 }
+            }
+        })
     }
     
     private func copyToFavorites() {
@@ -1187,9 +1444,44 @@ struct FullScreenImageView: View {
         }
     }
     
-    private func showNotification(_ message: String) {
+    private func copyImageToClipboard() {
+        let targetURL = session?.fullScreenImageURL ?? url
+        DispatchQueue.global(qos: .userInitiated).async {
+            let image = NSImage(contentsOf: targetURL)
+            DispatchQueue.main.async {
+                if let image {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.writeObjects([image])
+                    self.showNotification("Imagen copiada", color: .green)
+                } else {
+                    self.showNotification("No se pudo copiar la imagen", color: .red)
+                }
+            }
+        }
+    }
+
+    private func copyPP13Prompt() {
+        let targetURL = session?.fullScreenImageURL ?? url
+        DispatchQueue.global(qos: .userInitiated).async {
+            let prompt = ComfyUIMetadataParser.extractGenerationMetadata(from: targetURL)?
+                .pp13Prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                if let prompt, !prompt.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(prompt, forType: .string)
+                    self.showNotification("Imagen copiada", color: .green)
+                } else {
+                    self.showNotification("No tiene texto", color: .red)
+                }
+            }
+        }
+    }
+
+    private func showNotification(_ message: String, color: Color? = nil) {
         withAnimation {
             notificationMessage = message
+            notificationColor = color
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -1208,7 +1500,7 @@ struct FullScreenImageView: View {
     }
 
     // Cambio 2A: Downsampling adaptativo para prevenir OOM (93% reducción de RAM)
-    private func downsample(imageAt url: URL, to pointSize: CGSize, scale: CGFloat) -> NSImage? {
+    private static func downsample(imageAt url: URL, to pointSize: CGSize, scale: CGFloat) -> NSImage? {
         let options: [CFString: Any] = [
             kCGImageSourceThumbnailMaxPixelSize: max(pointSize.width, pointSize.height) * scale,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1234,7 +1526,8 @@ struct CompareImagePanel: View {
     @State private var nsImage: NSImage?
     @State private var gifFrames: [GIFFrame]?
     @State private var currentFrameIndex: Int = 0
-    @State private var animationTimer: Timer?
+    @State private var gifTicker = GIFTicker()
+    @State private var loader = LatestLoader()
 
     var body: some View {
         ZStack {
@@ -1249,7 +1542,10 @@ struct CompareImagePanel: View {
             }
         }
         .onAppear { loadImage(from: url) }
-        .onDisappear { stopGIFAnimation() }
+        .onDisappear {
+            loader.cancel()
+            gifTicker.stop()
+        }
     }
 
     @ViewBuilder
@@ -1280,38 +1576,22 @@ struct CompareImagePanel: View {
     }
 
     private func loadImage(from url: URL) {
-        DispatchQueue.global(qos: .userInteractive).async {
-            if GIFAnimator.isGIF(url), let frames = GIFAnimator.extractFrames(from: url) {
-                DispatchQueue.main.async {
-                    self.gifFrames = frames
-                    self.currentFrameIndex = 0
-                    self.startGIFAnimation(frames)
-                }
-            } else if let img = NSImage(contentsOf: url) {
-                DispatchQueue.main.async { self.nsImage = img }
+        loader.load({ isCancelled in
+            if GIFAnimator.isGIF(url), let frames = GIFAnimator.extractFrames(from: url, isCancelled: isCancelled) {
+                return .gif(frames)
             }
-        }
-    }
-
-    private func stopGIFAnimation() {
-        animationTimer?.invalidate()
-        animationTimer = nil
-    }
-
-    private func startGIFAnimation(_ frames: [GIFFrame]) {
-        stopGIFAnimation()
-        guard !frames.isEmpty else { return }
-        var frameIndex = 0
-        func scheduleNext() {
-            animationTimer = Timer.scheduledTimer(withTimeInterval: frames[frameIndex].duration, repeats: false) { _ in
-                DispatchQueue.main.async {
-                    frameIndex = (frameIndex + 1) % frames.count
-                    self.currentFrameIndex = frameIndex
-                    scheduleNext()
-                }
+            guard !isCancelled() else { return nil }
+            return NSImage(contentsOf: url).map { .image($0) }
+        }, deliver: { content in
+            switch content {
+            case .image(let image):
+                nsImage = image
+            case .gif(let frames):
+                gifFrames = frames
+                currentFrameIndex = 0
+                gifTicker.start(frames) { currentFrameIndex = $0 }
             }
-        }
-        scheduleNext()
+        })
     }
 }
 
@@ -1376,6 +1656,7 @@ struct RubberBandSelectionGesture: ViewModifier {
     let folderContents: [FileItem]
     let columns: Int
     let viewportWidth: CGFloat
+    let isList: Bool
 
     @State private var dragStart: CGPoint?
     @State private var dragCurrent: CGPoint?
@@ -1446,11 +1727,12 @@ struct RubberBandSelectionGesture: ViewModifier {
         guard itemCount > 0, columns > 0 else { return result }
 
         let cellW = GridLayout.cellWidth(viewportWidth: viewportWidth, columns: columns)
-        let rowStride = GridLayout.cellHeight + GridLayout.spacing
+        let cellHeight = GridLayout.cellHeight(isList: isList)
+        let rowStride = cellHeight + GridLayout.rowSpacing(isList: isList)
         let colStride = cellW + GridLayout.spacing
         let scrollMinY = GridScrollOffset.contentMinY
 
-        let minRow = max(0, Int(floor((rect.minY - scrollMinY - GridLayout.padding - GridLayout.cellHeight) / rowStride)))
+        let minRow = max(0, Int(floor((rect.minY - scrollMinY - GridLayout.padding - cellHeight) / rowStride)))
         let maxRow = min((itemCount - 1) / columns, Int(floor((rect.maxY - scrollMinY - GridLayout.padding) / rowStride)))
         guard minRow <= maxRow else { return result }
 
@@ -1466,7 +1748,8 @@ struct RubberBandSelectionGesture: ViewModifier {
                     forIndex: index,
                     columns: columns,
                     viewportWidth: viewportWidth,
-                    scrollMinY: scrollMinY
+                    scrollMinY: scrollMinY,
+                    isList: isList
                 )
                 if rect.intersects(frame) {
                     result.insert(folderContents[index].url)
@@ -1483,14 +1766,16 @@ extension View {
         activeItemURL: Binding<URL?>,
         folderContents: [FileItem],
         columns: Int,
-        viewportWidth: CGFloat
+        viewportWidth: CGFloat,
+        isList: Bool
     ) -> some View {
         modifier(RubberBandSelectionGesture(
             selectedItemURLs: selectedItemURLs,
             activeItemURL: activeItemURL,
             folderContents: folderContents,
             columns: columns,
-            viewportWidth: viewportWidth
+            viewportWidth: viewportWidth,
+            isList: isList
         ))
     }
 }
@@ -1515,7 +1800,8 @@ struct GridItemCell: View {
     let isBookmarked: Bool
     let toggleBookmarkAction: () -> Void
     let isSingleSelection: Bool
-    let performDropAction: (URL) -> Void
+    let performDropAction: ([NSItemProvider], URL) -> Void
+    let onDragStart: (URL) -> Void
     let updateSelectionAnchorAction: (URL) -> Void
     let isActive: Bool
     let canCompare: Bool
@@ -1523,26 +1809,72 @@ struct GridItemCell: View {
     var setTagColorAction: ((URL, FinderColor?) -> Void)? = nil
     var onActivatePane: (() -> Void)? = nil
     var onItemClick: ((FileItem) -> Void)? = nil
+    var isListRow: Bool = false
+    /// Ancho de la fila en modo lista: decide qué columnas caben.
+    var rowWidth: CGFloat = 0
 
     @State private var isTargeted: Bool = false
 
-    var body: some View {
-        VStack {
-            if item.isDirectory {
-                Image(systemName: "folder.fill")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 50, height: 50)
-                    .foregroundColor(item.tagColor?.color ?? .gray)
-            } else {
-                FileItemView(item: item)
-            }
-            Text(item.url.lastPathComponent)
-                .font(.caption)
-                .lineLimit(1)
-                .truncationMode(.middle)
+    @ViewBuilder
+    private func icon(side: CGFloat) -> some View {
+        if item.isDirectory {
+            Image(systemName: "folder.fill")
+                .resizable()
+                .scaledToFit()
+                .frame(width: side * 0.625, height: side * 0.625)
+                .foregroundColor(item.tagColor?.color ?? .gray)
+                .frame(width: isListRow ? side : nil)
+        } else {
+            FileItemView(item: item, side: side)
         }
-        .padding(8)
+    }
+
+    private var nameText: some View {
+        Text(item.url.lastPathComponent)
+            .lineLimit(1)
+            .truncationMode(.middle)
+    }
+
+    @ViewBuilder
+    private var cellContent: some View {
+        if isListRow {
+            HStack(spacing: 8) {
+                icon(side: 26)
+                nameText
+                    .font(.system(size: 12))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Group {
+                    if rowWidth > 560 {
+                        Text(item.isDirectory ? "Carpeta" : item.url.pathExtension.uppercased())
+                            .frame(width: 60, alignment: .leading)
+                    }
+                    if rowWidth > 320 {
+                        Text(item.isDirectory ? "—" : ByteCountFormatter.string(fromByteCount: item.fileSize, countStyle: .file))
+                            .frame(width: 70, alignment: .trailing)
+                    }
+                    // La misma fecha por la que ordena "Order by date"
+                    if rowWidth > 440 {
+                        Text(item.creationDate.formatted(date: .numeric, time: .shortened))
+                            .frame(width: 120, alignment: .trailing)
+                    }
+                }
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack {
+                icon(side: 80)
+                nameText.font(.caption)
+            }
+            .padding(8)
+        }
+    }
+
+    var body: some View {
+        cellContent
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(isSelected ? Color.blue.opacity(0.2) : Color.clear)
@@ -1552,6 +1884,7 @@ struct GridItemCell: View {
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
         )
         .help(item.url.lastPathComponent)
+        .contentShape(Rectangle())
         .onTapGesture {
             onActivatePane?()
             if let onItemClick = onItemClick {
@@ -1571,7 +1904,7 @@ struct GridItemCell: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: GridLayout.cellHeight)
+        .frame(height: GridLayout.cellHeight(isList: isListRow))
         .contextMenu {
             Button { currentSortOrder = .name } label: {
                 Label("Order by name", systemImage: currentSortOrder == .name ? "checkmark" : "")
@@ -1646,6 +1979,9 @@ struct GridItemCell: View {
             Button { findInFinderAction(item.url) } label: {
                 Label("Find in Finder", systemImage: "magnifyingglass")
             }
+            Button { TerminalLauncher.open(at: item.isDirectory ? item.url : item.url.deletingLastPathComponent()) } label: {
+                Label("Abrir Terminal aquí", systemImage: "terminal")
+            }
             Button { renameItemAction(item.url) } label: {
                 Label(selectedItemURLs.count > 1 && selectedItemURLs.contains(item.url) ? "Rename \(selectedItemURLs.count) Items..." : "Rename...", systemImage: "pencil.line")
             }
@@ -1663,14 +1999,13 @@ struct GridItemCell: View {
                 selectedItemURLs = [item.url]
                 activeItemURL = item.url
             }
+            onDragStart(item.url)
             return NSItemProvider(object: item.url as NSURL)
         }
         .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
-            if item.isDirectory {
-                performDropAction(item.url)
-                return true
-            }
-            return false
+            // Sobre un archivo equivale a soltar en la carpeta que se está viendo.
+            performDropAction(providers, item.isDirectory ? item.url : item.url.deletingLastPathComponent())
+            return true
         }
     }
 }
@@ -1681,7 +2016,8 @@ struct GridItemCell: View {
 enum GridLayout {
     static let padding: CGFloat = 16
     static let spacing: CGFloat = 16
-    static let cellHeight: CGFloat = 110
+    static func cellHeight(isList: Bool) -> CGFloat { isList ? 30 : 110 }
+    static func rowSpacing(isList: Bool) -> CGFloat { isList ? 2 : spacing }
     static let columnWidthDivisor: CGFloat = 116
 
     static func columnCount(for viewportWidth: CGFloat) -> Int {
@@ -1692,12 +2028,13 @@ enum GridLayout {
         (viewportWidth - padding * 2 - spacing * CGFloat(columns - 1)) / CGFloat(columns)
     }
 
-    static func frame(forIndex index: Int, columns: Int, viewportWidth: CGFloat, scrollMinY: CGFloat) -> CGRect {
+    static func frame(forIndex index: Int, columns: Int, viewportWidth: CGFloat, scrollMinY: CGFloat, isList: Bool) -> CGRect {
+        let cellHeight = cellHeight(isList: isList)
         let cellW = cellWidth(viewportWidth: viewportWidth, columns: columns)
         let row = index / columns
         let col = index % columns
         let x = padding + CGFloat(col) * (cellW + spacing)
-        let y = scrollMinY + padding + CGFloat(row) * (cellHeight + spacing)
+        let y = scrollMinY + padding + CGFloat(row) * (cellHeight + rowSpacing(isList: isList))
         return CGRect(x: x, y: y, width: cellW, height: cellHeight)
     }
 }
@@ -1789,6 +2126,14 @@ class ContextMenuHandler: NSObject {
         DispatchQueue.main.async {
             guard let url = self.session?.activeItemURL else { return }
             self.session?.findInFinder(url)
+        }
+    }
+    @objc func openTerminal() {
+        DispatchQueue.main.async {
+            guard let session = self.session else { return }
+            let activeFolder = session.folderContents.first { $0.url == session.activeItemURL && $0.isDirectory }?.url
+            guard let folder = activeFolder ?? session.currentFolderURL else { return }
+            TerminalLauncher.open(at: folder)
         }
     }
     @objc func compare() {
@@ -1908,9 +2253,8 @@ struct WorkspaceView: View {
         SidebarNavigationView(
             manager: sidebarManager,
             selectedFolderURL: activeSidebarSelectionBinding,
-            performDropAction: { destinationURL in
-                let urlsToMove = Array(activeSession().selectedItemURLs)
-                activeSession().moveFiles(urls: urlsToMove, to: destinationURL)
+            performDropAction: { providers, destinationURL in
+                handleDrop(providers, to: destinationURL, in: activeSession())
             }
         )
             .fileImporter(
@@ -1999,6 +2343,32 @@ struct WorkspaceView: View {
         }
     }
 
+    /// Mueve (o copia, con ⌥ al soltar) a `destination` exactamente lo que se soltó: la selección arrastrada dentro de la
+    /// app, o los archivos que vienen de Finder u otra app.
+    private func handleDrop(_ providers: [NSItemProvider], to destination: URL, in targetSession: BrowserSession) {
+        // Leer ⌥ ahora: al terminar la carga asíncrona el usuario ya pudo soltar la tecla.
+        let isCopy = NSEvent.modifierFlags.contains(.option)
+        FileDrop.loadURLs(from: providers) { dropped in
+            let resolved = InternalDrag.shared.resolve(dropped: dropped)
+            let urls = FileDrop.droppable(resolved.urls, to: destination, isCopy: isCopy)
+            guard !urls.isEmpty else { return }
+
+            // La sesión de origen registra el undo, así que también conserva el foco.
+            let source = resolved.session ?? targetSession
+            activePane = (source === sessionRight) ? .right : .left
+
+            source.moveFiles(urls: urls, to: destination, isCopy: isCopy) {
+                var touched = Set(urls.map { $0.deletingLastPathComponent().standardizedFileURL.path })
+                touched.insert(destination.standardizedFileURL.path)
+                for pane in isSplitViewEnabled ? [session, sessionRight] : [session] {
+                    if let folder = pane.currentFolderURL, touched.contains(folder.standardizedFileURL.path) {
+                        pane.reloadCurrentFolder(sidebarManager: sidebarManager)
+                    }
+                }
+            }
+        }
+    }
+
     private func reloadActivePane() {
         let active = activeSession()
         active.reloadCurrentFolder(sidebarManager: sidebarManager)
@@ -2008,11 +2378,11 @@ struct WorkspaceView: View {
         }
     }
 
-    @State private var eventMonitor: Any?
+    @State private var eventMonitor = EventMonitor()
 
     private func setupKeyboardMonitor() {
-        if eventMonitor == nil {
-            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        if !eventMonitor.isInstalled {
+            eventMonitor.install(.keyDown) { event in
                 let shiftPressed = event.modifierFlags.contains(.shift)
                 let commandPressed = event.modifierFlags.contains(.command)
                 let controlPressed = event.modifierFlags.contains(.control)
@@ -2057,15 +2427,10 @@ struct WorkspaceView: View {
                     if chars == "v" {
                         // ⌘⌥V (convención Finder) o ⌘⇧V mueven; ⌘V copia
                         let movePressed = shiftPressed || event.modifierFlags.contains(.option)
-                        activeSession().pasteFromClipboard(move: movePressed)
-                        // Force both panels to refresh
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            if let leftFolder = session.currentFolderURL {
-                                session.loadFolder(url: leftFolder, sidebarManager: sidebarManager)
-                            }
-                            if isSplitViewEnabled, let rightFolder = sessionRight.currentFolderURL {
-                                sessionRight.loadFolder(url: rightFolder, sidebarManager: sidebarManager)
-                            }
+                        let target = activeSession()
+                        let other = (target === session) ? sessionRight : session
+                        target.pasteFromClipboard(move: movePressed) {
+                            if isSplitViewEnabled { other.reloadCurrentFolder(sidebarManager: sidebarManager) }
                         }
                         return nil
                     } else if chars == "c" {
@@ -2080,6 +2445,25 @@ struct WorkspaceView: View {
                     } else if chars == "r" && !shiftPressed && !optionPressed && !controlPressed {
                         reloadActivePane()
                         return nil
+                    } else if chars == "g" && shiftPressed && !optionPressed && !controlPressed {
+                        promptGoToPath()
+                        return nil
+                    } else if !shiftPressed && !optionPressed && !controlPressed {
+                        // Mismos atajos que el Finder
+                        switch chars {
+                        case "f":
+                            presentFilter()
+                            return nil
+                        case "d":
+                            // Mantener la tecla no debe crear copias en cadena
+                            if !event.isARepeat { activeSession().duplicateSelected() }
+                            return nil
+                        case "i":
+                            activeSession().showPropertiesOfSelection()
+                            return nil
+                        default:
+                            break
+                        }
                     }
                 }
 
@@ -2107,11 +2491,14 @@ struct WorkspaceView: View {
                         if event.keyCode == 126 { // Up arrow
                             activeSession().navigateUp()
                             return nil
-                        } else if event.keyCode == 33 { // [ bracket
-                            activeSession().navigateToFirst()
+                        } else if !controlPressed && (event.keyCode == 36 || event.keyCode == 76) { // ⌘↩ / ⌘Enter - renombrar
+                            activeSession().renameSelected()
                             return nil
-                        } else if event.keyCode == 30 { // ] bracket
-                            activeSession().navigateToLast()
+                        } else if event.keyCode == 33 { // [ bracket - atrás
+                            activeSession().goBack()
+                            return nil
+                        } else if event.keyCode == 30 { // ] bracket - adelante
+                            activeSession().goForward()
                             return nil
                         } else if event.keyCode == 123 { // Left arrow
                             if activeSession().fullScreenImageURL == nil {
@@ -2171,10 +2558,10 @@ struct WorkspaceView: View {
                         return nil
                     default:
                         if let chars = event.charactersIgnoringModifiers, chars.count == 1 {
-                            let char = chars.lowercased()
-                            let allowedCharacterSet = CharacterSet.letters.union(.decimalDigits)
-                            if char.rangeOfCharacter(from: allowedCharacterSet) != nil {
-                                activeSession().jumpToFirstItem(startingWith: char)
+                            let allowedCharacterSet = CharacterSet.alphanumerics
+                                .union(.punctuationCharacters).union(.symbols).union(CharacterSet(charactersIn: " "))
+                            if chars.rangeOfCharacter(from: allowedCharacterSet) != nil,
+                               activeSession().typeSelect(chars) {
                                 return nil
                             }
                         }
@@ -2184,6 +2571,35 @@ struct WorkspaceView: View {
                 
                 return event
             }
+        }
+    }
+
+    /// ⌘⇧G: va a una ruta escrita o pegada, en el panel activo.
+    private func promptGoToPath() {
+        guard let text = GoToPathPrompt.run() else { return }
+        let target = activeSession()
+        let base = target.currentFolderURL
+        Task {
+            // Fuera del hilo principal: un disco de red caído puede tardar en responder.
+            let destination = await Task.detached { PathDestination.resolve(text, relativeTo: base) }.value
+            guard let destination else {
+                target.showNotification("⚠️ No es una ruta de archivo válida")
+                return
+            }
+            if target === sessionRight { sidebarSelectionRight = nil } else { sidebarSelection = nil }
+            target.go(to: destination)
+        }
+    }
+
+    /// ⌘F: abre el filtro del panel activo, o le devuelve el foco si ya está abierto.
+    private func presentFilter() {
+        let target = activeSession()
+        if target.isFilterBarPresented {
+            let isLeft = target === session
+            focusedField = isLeft ? .filterInputLeft : .filterInputRight
+            focusSearchField(for: isLeft ? .left : .right)
+        } else {
+            target.isFilterBarPresented = true
         }
     }
 
@@ -2308,6 +2724,7 @@ struct WorkspaceView: View {
 
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Find in Finder", action: #selector(ContextMenuHandler.findInFinder), keyEquivalent: "").target = handler
+        menu.addItem(withTitle: "Abrir Terminal aquí", action: #selector(ContextMenuHandler.openTerminal), keyEquivalent: "").target = handler
         menu.addItem(withTitle: "Rename", action: #selector(ContextMenuHandler.renameSelected), keyEquivalent: "").target = handler
         menu.addItem(withTitle: "Delete", action: #selector(ContextMenuHandler.deleteSelected), keyEquivalent: "").target = handler
 
@@ -2602,7 +3019,7 @@ struct WorkspaceView: View {
 
                     Spacer()
 
-                    Text("\(activeSession().imageItems.count) images" + (activeSession().otherFilesDisplayCount > 0 ? " | \(activeSession().otherFilesDisplayCount) other files" : ""))
+                    Text("\(activeSession().imageItems.count) images" + (activeSession().videoCount > 0 ? " | \(activeSession().videoCount) videos" : "") + (activeSession().otherFilesDisplayCount > 0 ? " | \(activeSession().otherFilesDisplayCount) other files" : ""))
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                         .padding(.trailing, 8)
@@ -2684,19 +3101,8 @@ struct WorkspaceView: View {
                         onActivatePane: {
                             activePane = .left
                         },
-                        onDropFiles: { droppedURLs in
-                            guard let destFolder = session.currentFolderURL else { return }
-                            let sourceURLs = !droppedURLs.isEmpty ? droppedURLs : Array(sessionRight.selectedItemURLs)
-                            guard !sourceURLs.isEmpty else { return }
-                            let originPane = activePane
-                            let source = (originPane == .right) ? sessionRight : session
-                            source.moveFiles(urls: sourceURLs, to: destFolder) {
-                                session.loadFolder(url: destFolder, sidebarManager: sidebarManager)
-                                activePane = originPane
-                                if let activeURL = source.activeItemURL {
-                                    source.updateMetadata(for: activeURL)
-                                }
-                            }
+                        onDropFiles: { providers, destination in
+                            handleDrop(providers, to: destination, in: session)
                         }
                     )
                     .frame(minWidth: 200, maxWidth: .infinity, maxHeight: .infinity)
@@ -2707,7 +3113,7 @@ struct WorkspaceView: View {
                     })
                     .overlay(alignment: .top) {
                         if activePane == .left {
-                            Rectangle().fill(Color.blue).frame(height: 2)
+                            Rectangle().fill(Color.orange).frame(height: 2)
                         }
                     }
                     PaneBrowserView(
@@ -2728,19 +3134,8 @@ struct WorkspaceView: View {
                         onActivatePane: {
                             activePane = .right
                         },
-                        onDropFiles: { droppedURLs in
-                            guard let destFolder = sessionRight.currentFolderURL else { return }
-                            let sourceURLs = !droppedURLs.isEmpty ? droppedURLs : Array(session.selectedItemURLs)
-                            guard !sourceURLs.isEmpty else { return }
-                            let originPane = activePane
-                            let source = (originPane == .left) ? session : sessionRight
-                            source.moveFiles(urls: sourceURLs, to: destFolder) {
-                                sessionRight.loadFolder(url: destFolder, sidebarManager: sidebarManager)
-                                activePane = originPane
-                                if let activeURL = source.activeItemURL {
-                                    source.updateMetadata(for: activeURL)
-                                }
-                            }
+                        onDropFiles: { providers, destination in
+                            handleDrop(providers, to: destination, in: sessionRight)
                         }
                     )
                     .frame(minWidth: 200, maxWidth: .infinity, maxHeight: .infinity)
@@ -2751,7 +3146,7 @@ struct WorkspaceView: View {
                     })
                     .overlay(alignment: .top) {
                         if activePane == .right {
-                            Rectangle().fill(Color.blue).frame(height: 2)
+                            Rectangle().fill(Color.orange).frame(height: 2)
                         }
                     }
                 }
@@ -2762,6 +3157,9 @@ struct WorkspaceView: View {
                     session: session,
                     onActivatePane: {
                         activePane = .left
+                    },
+                    onDropFiles: { providers, destination in
+                        handleDrop(providers, to: destination, in: session)
                     }
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2887,20 +3285,16 @@ struct WorkspaceView: View {
                     ImmersiveWindowController.shared.hide()
                 }
             }
-            .onChange(of: session.undoHistory.count) { oldCount, newCount in
-                // Only reload when undo happens (count DECREASES), not on new actions
-                if newCount < oldCount && isSplitViewEnabled {
-                    if let rightFolder = sessionRight.currentFolderURL {
-                        sessionRight.loadFolder(url: rightFolder, sidebarManager: sidebarManager)
-                    }
+            .onChange(of: session.completedUndoCount) { _, _ in
+                // El undo pudo tocar la carpeta del otro panel
+                if isSplitViewEnabled {
+                    sessionRight.reloadCurrentFolder(sidebarManager: sidebarManager)
                 }
             }
-            .onChange(of: sessionRight.undoHistory.count) { oldCount, newCount in
-                // Only reload when undo happens (count DECREASES), not on new actions
-                if newCount < oldCount && isSplitViewEnabled {
-                    if let leftFolder = session.currentFolderURL {
-                        session.loadFolder(url: leftFolder, sidebarManager: sidebarManager)
-                    }
+            .onChange(of: sessionRight.completedUndoCount) { _, _ in
+                // El undo pudo tocar la carpeta del otro panel
+                if isSplitViewEnabled {
+                    session.reloadCurrentFolder(sidebarManager: sidebarManager)
                 }
             }
         )
@@ -2934,6 +3328,9 @@ struct WorkspaceView: View {
             .preferredColorScheme(.dark)
             .sheet(isPresented: $session.isShowingProperties) {
                 if let url = session.propertiesURL { PropertiesView(url: url) }
+            }
+            .sheet(isPresented: $sessionRight.isShowingProperties) {
+                if let url = sessionRight.propertiesURL { PropertiesView(url: url) }
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -3032,12 +3429,10 @@ struct WorkspaceView: View {
                     Button {
                         let newValue = !session.showAllFiles
                         session.showAllFiles = newValue
-                        if let url = session.currentFolderURL {
-                            session.loadFolder(url: url, sidebarManager: sidebarManager)
-                        }
+                        session.reloadCurrentFolder(sidebarManager: sidebarManager)
                         sessionRight.showAllFiles = newValue
-                        if isSplitViewEnabled, let url = sessionRight.currentFolderURL {
-                            sessionRight.loadFolder(url: url, sidebarManager: sidebarManager)
+                        if isSplitViewEnabled {
+                            sessionRight.reloadCurrentFolder(sidebarManager: sidebarManager)
                         }
                     } label: {
                         Label(session.showAllFiles ? "Hide Other Files" : "Show All Files", systemImage: session.showAllFiles ? "eye" : "eye.slash")
@@ -3055,6 +3450,14 @@ struct WorkspaceView: View {
                         Label("Split View", systemImage: isSplitViewEnabled ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
                     }
                     .keyboardShortcut("s", modifiers: [.command])
+                    Button {
+                        let pane = activeSession()
+                        pane.viewMode = pane.viewMode == .grid ? .list : .grid
+                    } label: {
+                        Label("List View", systemImage: activeSession().viewMode == .list ? "square.grid.2x2" : "list.bullet")
+                    }
+                    .keyboardShortcut("l", modifiers: [.command])
+                    .help("Alternar lista / cuadrícula del panel activo (⌘L)")
                     Button {
                         swapSplitPanes()
                     } label: {
@@ -3098,12 +3501,20 @@ struct WorkspaceView: View {
                     }
                 }
                 updateWindowTitle()
+                session.setWatching(true)
+                sessionRight.setWatching(isSplitViewEnabled)
+            }
+            .onChange(of: tab.isSplitViewEnabled) { _, enabled in
+                sessionRight.setWatching(enabled)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                session.refreshIfRemote()
+                sessionRight.refreshIfRemote()
             }
             .onDisappear {
-                if let monitor = eventMonitor {
-                    NSEvent.removeMonitor(monitor)
-                    eventMonitor = nil
-                }
+                session.setWatching(false)
+                sessionRight.setWatching(false)
+                eventMonitor.remove()
                 if session.fullScreenImageURL == nil {
                     ImmersiveWindowController.shared.hide()
                 }
@@ -3191,7 +3602,7 @@ struct ContentView: View {
     @StateObject private var sidebarManager = SidebarManager()
     @State private var tabs: [WorkspaceTab]
     @State private var activeTabID: WorkspaceTab.ID
-    @State private var tabKeyMonitor: Any?
+    @State private var tabKeyMonitor = EventMonitor()
 
     init() {
         if let restored = TabSessionStore.restore() {
@@ -3238,8 +3649,8 @@ struct ContentView: View {
     }
 
     private func setupTabKeyMonitor() {
-        guard tabKeyMonitor == nil else { return }
-        tabKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        guard !tabKeyMonitor.isInstalled else { return }
+        tabKeyMonitor.install(.keyDown) { event in
             // Si hay una hoja modal (como Ajustes) visible, no alternar pestañas
             if NSApp.keyWindow?.attachedSheet != nil {
                 return event
@@ -3261,10 +3672,7 @@ struct ContentView: View {
     }
 
     private func removeTabKeyMonitor() {
-        if let monitor = tabKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            tabKeyMonitor = nil
-        }
+        tabKeyMonitor.remove()
     }
 
     private func cycleTab(by offset: Int) {
@@ -3281,7 +3689,10 @@ struct ContentView: View {
     /// Imagen abierta desde fuera (Finder, "Open With"): se reutiliza una pestaña existente
     /// si ya tiene la carpeta o está en estado inicial (Home sin selección), o se abre en un tab nuevo.
     private func openFromExternal(_ url: URL) {
-        let folderURL = url.deletingLastPathComponent()
+        // Si llega una carpeta (p. ej. desde xComfy), se abre en el navegador sin modo imagen completa.
+        var isDirectory: ObjCBool = false
+        let isFolder = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        let folderURL = isFolder ? url : url.deletingLastPathComponent()
 
         let tab: WorkspaceTab
         if let existing = tabs.first(where: { $0.sidebarSelection == folderURL || $0.session.currentFolderURL == folderURL }) {
@@ -3303,9 +3714,15 @@ struct ContentView: View {
         }
 
         tab.sidebarSelection = folderURL
-        tab.session.activeItemURL = url
-        tab.session.selectedItemURLs = [url]
-        tab.session.fullScreenImageURL = url
+        if isFolder {
+            tab.session.activeItemURL = nil
+            tab.session.selectedItemURLs = []
+            tab.session.fullScreenImageURL = nil
+        } else {
+            tab.session.activeItemURL = url
+            tab.session.selectedItemURLs = [url]
+            tab.session.fullScreenImageURL = url
+        }
 
         if tab.session.currentFolderURL != folderURL {
             tab.session.loadFolder(url: folderURL, sidebarManager: sidebarManager)
@@ -3315,6 +3732,7 @@ struct ContentView: View {
         saveSession()
 
         NSApp.activate(ignoringOtherApps: true)
+        guard !isFolder else { return }
 
         DispatchQueue.main.async {
             ImmersiveWindowController.shared.show(onDismiss: {

@@ -127,13 +127,17 @@ struct SettingsView: View {
                     ShortcutRow(action: "Copy Item", key: "Cmd + C")
                     ShortcutRow(action: "Paste Item", key: "Cmd + V")
                     ShortcutRow(action: "Move Item", key: "Cmd + Shift + V / Cmd + Option + V")
+                    ShortcutRow(action: "Copy Instead of Move (Drag)", key: "Hold Option while dropping")
                     ShortcutRow(action: "Delete Item", key: "Backspace / Delete / Cmd + Backspace")
                     ShortcutRow(action: "Undo Last Action", key: "Cmd + Z")
                     ShortcutRow(action: "Create New Folder", key: "Cmd + Shift + N")
-                    ShortcutRow(action: "Rename Item", key: "F2 (Single Pane)")
-                    ShortcutRow(action: "Filter (Toggle)", key: "F3")
+                    ShortcutRow(action: "Rename Item", key: "Cmd + Return / F2 (Single Pane)")
+                    ShortcutRow(action: "Filter", key: "Cmd + F / F3")
+                    ShortcutRow(action: "Duplicate Selection", key: "Cmd + D")
+                    ShortcutRow(action: "File Properties", key: "Cmd + I")
                     ShortcutRow(action: "Context Menu", key: "Cmd + /")
                     ShortcutRow(action: "Mount SMB Server", key: "Cmd + K")
+                    ShortcutRow(action: "Reload Folder", key: "Cmd + R")
                 }
 
                 Divider().padding(.vertical, 8)
@@ -142,13 +146,26 @@ struct SettingsView: View {
                     Text("Navigation").font(.headline).foregroundColor(.secondary)
                     ShortcutRow(action: "Navigate Grid", key: "Arrow Keys")
                     ShortcutRow(action: "Multi-Select", key: "Shift + Arrow Keys")
+                    ShortcutRow(action: "Select Range", key: "Shift + Click")
+                    ShortcutRow(action: "Add / Remove from Selection", key: "Cmd + Click")
                     ShortcutRow(action: "Open Selected", key: "Enter / Space / Cmd + Down")
                     ShortcutRow(action: "Navigate Up Folder", key: "Cmd + Up")
-                    ShortcutRow(action: "Navigate Back", key: "Cmd + Left")
-                    ShortcutRow(action: "Navigate Forward", key: "Cmd + Right")
-                    ShortcutRow(action: "Jump to First Item", key: "Cmd + [ (or Cmd + Shift + Up)")
-                    ShortcutRow(action: "Jump to Last Item", key: "Cmd + ] (or Cmd + Shift + Down)")
-                    ShortcutRow(action: "Jump to Item by Letter", key: "Letter Key (A-Z, 0-9)")
+                    ShortcutRow(action: "Navigate Back", key: "Cmd + [ / Cmd + Left")
+                    ShortcutRow(action: "Navigate Forward", key: "Cmd + ] / Cmd + Right")
+                    ShortcutRow(action: "Go to Path", key: "Cmd + Shift + G")
+                    ShortcutRow(action: "Jump to First Item", key: "Cmd + Shift + Up")
+                    ShortcutRow(action: "Jump to Last Item", key: "Cmd + Shift + Down")
+                    ShortcutRow(action: "Jump to Item by Name", key: "Type the start of the name")
+                }
+
+                Divider().padding(.vertical, 8)
+
+                Group {
+                    Text("Tabs").font(.headline).foregroundColor(.secondary)
+                    ShortcutRow(action: "New Tab", key: "Cmd + T")
+                    ShortcutRow(action: "Close Tab", key: "Cmd + W")
+                    ShortcutRow(action: "Next Tab", key: "Control + Tab / Cmd + Shift + ]")
+                    ShortcutRow(action: "Previous Tab", key: "Control + Shift + Tab / Cmd + Shift + [")
                 }
 
                 Divider().padding(.vertical, 8)
@@ -159,6 +176,8 @@ struct SettingsView: View {
                     ShortcutRow(action: "Switch Active Pane", key: "Tab")
                     ShortcutRow(action: "Copy to Other Pane", key: "F1")
                     ShortcutRow(action: "Move to Other Pane", key: "F2")
+                    ShortcutRow(action: "Move to Left / Right Pane", key: "Option + Left / Right")
+                    ShortcutRow(action: "Copy to Left / Right Pane", key: "Cmd + Option + Left / Right")
                     ShortcutRow(action: "Select Tabs for Split Merge", key: "Cmd + Click (2 tabs), then \"Split\"")
                 }
 
@@ -166,7 +185,7 @@ struct SettingsView: View {
 
                 Group {
                     Text("Full-Screen Image Viewer").font(.headline).foregroundColor(.secondary)
-                    ShortcutRow(action: "Close Viewer", key: "Esc")
+                    ShortcutRow(action: "Close Viewer", key: "Esc / Cmd + W / Space (Images)")
                     ShortcutRow(action: "Toggle UI", key: "Tab")
                     ShortcutRow(action: "Previous/Next Image", key: "Arrow Keys")
                     ShortcutRow(action: "Copy to Favorites", key: "Cmd + M")
@@ -179,6 +198,31 @@ struct SettingsView: View {
                     ShortcutRow(action: "Reset Rotation", key: "Delete")
                     ShortcutRow(action: "Cycle Background Color", key: "Cmd + 1")
                     ShortcutRow(action: "Crop & Straighten", key: "C")
+                    ShortcutRow(action: "Copy Image", key: "Cmd + C")
+                    ShortcutRow(action: "Open in Photoshop", key: "Cmd + O")
+                    ShortcutRow(action: "Show Generation Metadata", key: "Option + I")
+                    ShortcutRow(action: "Copy Prompt", key: "F3")
+                }
+
+                Divider().padding(.vertical, 8)
+
+                Group {
+                    Text("Video (in the full-screen viewer)").font(.headline).foregroundColor(.secondary)
+                    Group {
+                        ShortcutRow(action: "Play / Pause", key: "Space")
+                        ShortcutRow(action: "Reverse / Pause / Forward (repeat = faster)", key: "J / K / L")
+                        ShortcutRow(action: "Mark In / Out", key: "I / O")
+                        ShortcutRow(action: "Clear Marks", key: "X")
+                        ShortcutRow(action: "Export Marked Range (Lossless)", key: "E")
+                        ShortcutRow(action: "Export Marked Range (Re-encoded)", key: "Shift + E")
+                    }
+                    Group {
+                        ShortcutRow(action: "Save Frame as PNG", key: "F")
+                        ShortcutRow(action: "Copy Frame", key: "Cmd + C")
+                        ShortcutRow(action: "Previous / Next Frame", key: ", / .")
+                        ShortcutRow(action: "Skip 2 Seconds", key: "Shift + Left / Right")
+                        ShortcutRow(action: "Speed / Mute / Image Adjustments", key: "S / M / A")
+                    }
                 }
 
                 Divider().padding(.vertical, 8)

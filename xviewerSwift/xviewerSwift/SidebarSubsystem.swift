@@ -444,7 +444,7 @@ class SidebarManager: ObservableObject {
 struct SidebarNavigationView: View {
     @ObservedObject var manager: SidebarManager
     @Binding var selectedFolderURL: URL?
-    var performDropAction: ((URL) -> Void)?
+    var performDropAction: (([NSItemProvider], URL) -> Void)?
 
     var body: some View {
         List(selection: $selectedFolderURL) {
@@ -457,6 +457,9 @@ struct SidebarNavigationView: View {
                         .contextMenu {
                             tagColorMenu(for: item)
                             Divider()
+                            Button { TerminalLauncher.open(at: item.url) } label: {
+                                Label("Abrir Terminal aquí", systemImage: "terminal")
+                            }
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([item.url])
                             } label: {
@@ -475,6 +478,9 @@ struct SidebarNavigationView: View {
                             .contextMenu {
                                 tagColorMenu(for: item)
                                 Divider()
+                                Button { TerminalLauncher.open(at: item.url) } label: {
+                                    Label("Abrir Terminal aquí", systemImage: "terminal")
+                                }
                                 Button {
                                     NSWorkspace.shared.activateFileViewerSelecting([item.url])
                                 } label: {
@@ -494,6 +500,9 @@ struct SidebarNavigationView: View {
                             .contextMenu {
                                 tagColorMenu(for: item)
                                 Divider()
+                                Button { TerminalLauncher.open(at: item.url) } label: {
+                                    Label("Abrir Terminal aquí", systemImage: "terminal")
+                                }
                                 Button(role: .destructive) {
                                     manager.removeNetworkMount(url: item.url)
                                 } label: {
@@ -512,6 +521,9 @@ struct SidebarNavigationView: View {
                         .contextMenu {
                             tagColorMenu(for: item)
                             Divider()
+                            Button { TerminalLauncher.open(at: item.url) } label: {
+                                Label("Abrir Terminal aquí", systemImage: "terminal")
+                            }
                             Button(role: .destructive) {
                                 manager.unpinFolder(url: item.url)
                             } label: {
@@ -529,6 +541,9 @@ struct SidebarNavigationView: View {
                         .contextMenu {
                             tagColorMenu(for: item)
                             Divider()
+                            Button { TerminalLauncher.open(at: item.url) } label: {
+                                Label("Abrir Terminal aquí", systemImage: "terminal")
+                            }
                             Button {
                                 manager.pinFolder(url: item.url)
                             } label: {
@@ -573,7 +588,7 @@ struct SidebarNavigationView: View {
 // Componente visual aislado para mantener limpio el List principal
 fileprivate struct SidebarItemRow: View {
     let item: SidebarFolderItem
-    var performDropAction: ((URL) -> Void)?
+    var performDropAction: (([NSItemProvider], URL) -> Void)?
 
     @State private var isTargeted: Bool = false
 
@@ -598,7 +613,7 @@ fileprivate struct SidebarItemRow: View {
         .background(isTargeted ? Color.blue.opacity(0.2) : Color.clear)
         .cornerRadius(4)
         .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
-            performDropAction?(item.url)
+            performDropAction?(providers, item.url)
             return true
         }
     }
