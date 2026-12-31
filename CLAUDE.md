@@ -10,7 +10,7 @@ This is a macOS SwiftUI app (v1.4). Open and build via Xcode:
 open xviewerSwift/xviewerSwift.xcodeproj
 ```
 
-There is no CLI build command — the project must be built and run through Xcode (⌘R). Minimum target: macOS 13.0 (Ventura), Xcode 15+.
+Or from the terminal, in `xviewerSwift/`: `xcodebuild -scheme xviewerSwift -configuration Debug build`. Minimum target: macOS 13.0 (Ventura), Xcode 15+.
 
 There are no automated tests. The `test.swift`, `test_alert.swift`, and `test_modifier.swift` files in the root of `xviewerSwift/` are scratch/experimental files, not a test suite.
 
@@ -39,9 +39,11 @@ Three-tier pipeline in `FileItemView.loadThumbnail()`:
 2. **Disk cache** (`ThumbnailDiskCache`, JPEG at `~/Library/Caches/com.d13.xviewerSwift/Thumbnails/`) — keyed by SHA256 of `path_modDate_fileSize`
 3. **Generation** — 150ms scroll-settle debounce, then `ThumbnailLoader` semaphore (8 concurrent local / 2 remote), CGImageSource for local files or `QLThumbnailGenerator` as fallback
 
-### Keyboard Handling
+### Commands, Keyboard and Console
 
-Two parallel systems exist (a known area of complexity): SwiftUI `.keyboardShortcut` modifiers on invisible `Button` views in `shortcutsGroup`, and an `NSEvent.addLocalMonitorForEvents` in `setupKeyboardMonitor()`. The monitor handles keys that SwiftUI shortcuts can't reliably intercept (arrow keys, character-jump-to-item, F2). The monitor checks `firstResponder` class name for "Text" to avoid intercepting rename text fields.
+`CommandRegistry.swift` defines every grid command once (`AppCommand.all`: title, shortcuts, console name). `WorkspaceView.handleKeyDown` (an `NSEvent` local monitor) matches keys against it and `WorkspaceView.perform(_:)` is the only place that runs them; the `Cmd + /` menu, the console and the Settings shortcut list read the same registry. Add new grid shortcuts there, not with `.keyboardShortcut`. The monitor ignores keys while a text field, dialog, sheet or the immersive window has focus. The full-screen viewer still has its own shortcuts, including F2 (move the viewed photo and its `PhotoGroup` companions to the other pane) and Cmd + Z (undo only those moves).
+
+The console (`ConsoleBar` → `ConsoleModel`, one per `BrowserSession`) parses `query | action | action` with `ConsoleLanguage.swift`, which is pure (no disk or UI). The query is applied live through `BrowserSession.consoleQuery`.
 
 ### File Operations
 
@@ -49,7 +51,7 @@ All file operations use security-scoped URLs. The pattern is always: `startAcces
 
 ### Image Formats
 
-`jpg`, `jpeg`, `png`, `gif`, `heic`, `webp` are image items; `mp4`, `m4v`, `mov` are video items (`FileItem.videoExtensions`), played in the full-screen viewer by `VideoPlayerView`. Other file types are counted in `otherFileCount` but not displayed. `imageItems` is images only (compare, partitioning); `mediaItems` (images + videos) drives full-screen navigation.
+`jpg`, `jpeg`, `png`, `gif`, `heic`, `webp`, `psd` are image items (PSD cannot be cropped: saving would flatten its layers); `mp4`, `m4v`, `mov` are video items (`FileItem.videoExtensions`), played in the full-screen viewer by `VideoPlayerView`. Other file types are counted in `otherFileCount` but not displayed. `wav` files are audio items (`FileItem.audioExtensions`), shown as a waveform (`AudioWaveform.swift`). Video and audio share the transport, marks and DaVinci Resolve-style shortcuts (`VideoReview`, `handlePlaybackKey`). `imageItems` is images only (compare, partitioning); `mediaItems` (images + videos + audio) drives full-screen navigation.
 
 ### External App Integration
 

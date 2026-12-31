@@ -74,6 +74,35 @@ It competes with fast viewers like ApolloOne and FastRawViewer, but differentiat
 
 ## Keyboard Shortcuts
 
+### Command Console
+Press `:` (or `Cmd + Shift + P`) to focus the console at the bottom of the window. The grid filters while you type, and the line above the prompt says exactly what `Enter` will do.
+
+```text
+ext:png size:>5mb date:today | mv ~/Best
+neon -draft | rename neon_{n:3}
+type:image tag:red | trash
+```
+
+| Filter | Example |
+|--------|---------|
+| Name (accents and case ignored) | `neon`, `"neon city"`, `*.jpg`, `-draft` |
+| `ext:` / `type:` / `tag:` | `ext:png,jpg` · `type:video` · `tag:red`, `tag:any`, `tag:none` |
+| `size:` | `size:>5mb`, `size:1mb..5mb` |
+| `date:` (creation date) | `date:today`, `date:<7d`, `date:2026-12`, `date:2026-12-01..2026-12-24` |
+
+| Action | What it does |
+|--------|--------------|
+| `mv` / `cp` folder | Move or copy; `other` is the other pane |
+| `tag` color | Set the Finder color, or `none` |
+| `rename` template | `{name}`, `{n}`, `{n:3}`, `{date}`; the extension is kept |
+| `trash` | Asks for a second `Enter` |
+| `select`, `compare`, `open`, `sort` | Act on the grid |
+| `cd`, `mkdir` | On their own, without a filter |
+
+Without a filter, an action applies to the selection (`mv ~/Best`). With a filter, it applies to every matching file; folders only with `type:folder`. App commands such as `undo`, `split` or `reload` also work. `Tab` completes, `Up` / `Down` browse the history, `Esc` cancels. `Enter` on a filter alone keeps it and returns to the grid, where `Esc` clears it.
+
+`Cmd + Z` undoes moves, copies, batch renames, tags and files sent to the Trash.
+
 ### Grid/Browser View
 | Action | Shortcut |
 |--------|----------|

@@ -54,10 +54,9 @@ struct FileItem: Identifiable, Hashable {
     let isLocal: Bool
     var tagColor: FinderColor? = nil
 
-    var isImage: Bool {
-        let ext = url.pathExtension.lowercased()
-        return ["jpg", "jpeg", "png", "gif", "heic", "webp"].contains(ext)
-    }
+    static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "heic", "webp", "psd"]
+
+    var isImage: Bool { Self.imageExtensions.contains(url.pathExtension.lowercased()) }
 
     /// Formatos que AVFoundation reproduce de forma nativa.
     static let videoExtensions: Set<String> = ["mp4", "m4v", "mov"]
@@ -68,8 +67,21 @@ struct FileItem: Identifiable, Hashable {
 
     var isVideo: Bool { Self.isVideoURL(url) }
 
+    static let audioExtensions: Set<String> = ["wav"]
+
+    static func isAudioURL(_ url: URL) -> Bool {
+        audioExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    var isAudio: Bool { Self.isAudioURL(url) }
+
+    /// Video o audio: usan el reproductor y los atajos de transporte.
+    static func isPlayableURL(_ url: URL) -> Bool {
+        isVideoURL(url) || isAudioURL(url)
+    }
+
     /// Se muestra con miniatura y se abre en el visor a pantalla completa.
-    var isMedia: Bool { isImage || isVideo }
+    var isMedia: Bool { isImage || isVideo || isAudio }
 }
 
 extension String {
@@ -241,6 +253,20 @@ extension ThumbnailCache {
             guard !Task.isCancelled else { return nil }
 
             if let cached = ThumbnailCache.shared.get(for: url, modificationDate: item.modificationDate, fileSize: item.fileSize) { return cached }
+
+            if item.isAudio {
+                // En red habría que descargar el archivo completo: se queda el icono.
+                guard item.isLocal else { return nil }
+                let task = Task.detached(priority: .userInitiated) {
+                    AudioWaveform.thumbnail(of: url, pixelSize: Int(ThumbnailCache.localPixelSize))
+                }
+                guard let img = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() }) else { return nil }
+                ThumbnailCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
+                Task.detached(priority: .background) {
+                    ThumbnailDiskCache.shared.set(img, for: url, modificationDate: item.modificationDate, fileSize: item.fileSize)
+                }
+                return img
+            }
 
             if item.isVideo {
                 // CGImageSource no lee video: QuickLook extrae un fotograma
@@ -668,6 +694,9 @@ struct FullScreenImageView: View {
     /// Se llama tras sobrescribir el archivo con un recorte: (archivo editado, backup del original).
     var onImageEdited: ((URL, URL) -> Void)? = nil
     var onCopyToOtherPane: ((URL, @escaping (String) -> Void) -> Void)? = nil
+    var onMoveToOtherPane: ((URL, @escaping (String) -> Void) -> Void)? = nil
+    /// ⌘Z: deshace el último F2; el aviso llega cuando los archivos ya regresaron.
+    var onUndoMove: ((@escaping (String) -> Void) -> Void)? = nil
     var session: BrowserSession? = nil
 
     @State private var nsImage: NSImage?
@@ -694,6 +723,8 @@ struct FullScreenImageView: View {
     @State private var showVideoControls = false
 
     private var isVideo: Bool { FileItem.isVideoURL(url) }
+    private var isAudio: Bool { FileItem.isAudioURL(url) }
+    private var isPlayable: Bool { FileItem.isPlayableURL(url) }
 
     private let backgroundColors: [Color] = [
         Color.black,           // 100% black
@@ -788,28 +819,66 @@ struct FullScreenImageView: View {
 
     // MARK: Revisión de video
 
-    /// J/K/L, marcas y extracción. Devuelve `false` si la tecla no es suya.
-    private func handleVideoReviewKey(_ event: NSEvent, isShift: Bool) -> Bool {
-        let keys: Set<UInt16> = [38, 40, 37, 34, 31, 7, 3, 14]
-        guard keys.contains(event.keyCode) else { return false }
-        // Mantener la tecla no debe acelerar ni crear archivos en cadena
-        guard !event.isARepeat else { return true }
-        switch event.keyCode {
-        case 38: showNotification(videoReview.shuttleBackward()) // J
-        case 40: videoPlayer.pause() // K
-        case 37: showNotification(videoReview.shuttleForward(baseSpeed: videoSpeed)) // L
-        case 34: // I
-            videoReview.markIn()
-            showNotification("Entrada marcada")
-        case 31: // O
-            videoReview.markOut()
-            showNotification("Salida marcada")
-        case 7: // X
-            videoReview.clearMarks()
-            showNotification("Marcas borradas")
-        case 3: saveVideoFrame() // F
-        default: exportVideoRange(reencode: isShift) // E, ⇧E
+    /// Atajos de reproducción como en DaVinci Resolve. Devuelve `false` si la tecla no es suya.
+    private func handlePlaybackKey(_ event: NSEvent, target: URL) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isShift = flags == .shift
+        let isOption = flags == .option
+        let isPlain = flags.isEmpty
+        let isAudioTarget = FileItem.isAudioURL(target)
+        let code = event.keyCode
+
+        // Flechas y paso a paso: se pueden mantener pulsadas
+        if isPlain || isShift {
+            switch code {
+            case 123, 124: // ← →: un fotograma; con ⇧, un segundo
+                let direction = code == 123 ? -1 : 1
+                if isShift {
+                    skipVideo(by: Double(direction))
+                } else {
+                    videoReview.step(frames: direction)
+                }
+                return true
+            case 43, 47 where isPlain: // , y .
+                videoReview.step(frames: code == 43 ? -1 : 1)
+                return true
+            default:
+                break
+            }
         }
+
+        // ⌘/ alterna la repetición
+        if flags == .command && (code == 44 || event.charactersIgnoringModifiers == "/") {
+            videoReview.isLooping.toggle()
+            showNotification(videoReview.isLooping ? "Repetición activada" : "Repetición desactivada")
+            return true
+        }
+
+        let action: () -> Void
+        switch (code, flags) {
+        case (38, []): action = { showNotification(videoReview.shuttleBackward()) } // J
+        case (40, []): action = { videoPlayer.pause() } // K
+        case (37, []): action = { showNotification(videoReview.shuttleForward(baseSpeed: videoSpeed)) } // L
+        case (49, []): action = { videoReview.togglePlayback() } // Espacio
+        case (115, []): action = { videoReview.goToStart() } // Inicio
+        case (119, []): action = { videoReview.goToEnd() } // Fin
+        case (34, []): action = { videoReview.markIn(); showNotification("Entrada marcada") } // I
+        case (31, []): action = { videoReview.markOut(); showNotification("Salida marcada") } // O
+        case (34, .shift): action = { videoReview.goToIn() }
+        case (31, .shift): action = { videoReview.goToOut() }
+        case (34, .option): action = { videoReview.clearIn(); showNotification("Entrada borrada") }
+        case (31, .option): action = { videoReview.clearOut(); showNotification("Salida borrada") }
+        case (7, []), (7, .option): action = { videoReview.clearMarks(); showNotification("Marcas borradas") } // ⌥X
+        case (46, []): action = { toggleMute() } // M
+        case (1, []): action = { cycleVideoSpeed() } // S
+        case (14, []), (14, .shift): action = { exportVideoRange(reencode: isShift && !isAudioTarget) } // E, ⇧E
+        case (3, []) where !isAudioTarget: action = { saveVideoFrame() } // F
+        case (0, []) where !isAudioTarget: action = { showUI = true; showVideoControls.toggle() } // A
+        case (8, [.command]) where isAudioTarget: action = {} // ⌘C: no hay imagen que copiar
+        default: return false
+        }
+        // Mantener la tecla no debe acelerar ni crear archivos en cadena
+        if !event.isARepeat { action() }
         return true
     }
 
@@ -938,6 +1007,14 @@ struct FullScreenImageView: View {
                 .ignoresSafeArea()
                 .onTapGesture { onClose() }
             
+            if isAudio {
+                // El reproductor (sin imagen) carga el archivo y repite el tramo
+                VideoPlayerView(url: url, review: videoReview, adjustments: VideoAdjustments(), speed: videoSpeed)
+                    .frame(width: 1, height: 1)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                AudioWaveformView(url: url, review: videoReview)
+            } else {
             imageContent
                 .scaleEffect(x: isFlippedHorizontal && !isVideo ? -1 : 1, y: 1)
                 .rotationEffect(.degrees(isVideo ? 0 : zoomState.rotationAngle), anchor: .center)
@@ -985,6 +1062,7 @@ struct FullScreenImageView: View {
                         }
                 )
                 .gesture(TapGesture().onEnded { onClose() }, including: isVideo ? .subviews : .all)
+            }
             
             if showUI {
                 VStack {
@@ -1022,7 +1100,7 @@ struct FullScreenImageView: View {
                     Spacer()
                     HStack {
                         Spacer()
-                        if !isVideo, let image = nsImage {
+                        if !isPlayable, let image = nsImage {
                             Text("\(Int(image.size.width)) × \(Int(image.size.height))")
                                 .font(.system(size: 14, weight: .medium, design: .monospaced))
                                 .foregroundColor(.white)
@@ -1045,16 +1123,17 @@ struct FullScreenImageView: View {
                     .opacity(0)
             }
             
-            if showUI && isVideo {
+            if showUI && isPlayable {
                 VStack(alignment: .trailing, spacing: 6) {
                     Spacer()
-                    if showVideoControls {
+                    if showVideoControls && isVideo {
                         VideoControlsPanel(adjustments: videoAdjustmentsBinding,
                                            speed: $videoSpeed,
                                            isMuted: isVideoMuted,
                                            toggleMute: { toggleMute() })
                     }
-                    VideoTransportBar(player: videoPlayer,
+                    VideoTransportBar(isAudio: isAudio,
+                                      player: videoPlayer,
                                       isMuted: isVideoMuted,
                                       speed: videoSpeed,
                                       toggleMute: { toggleMute() },
@@ -1136,7 +1215,7 @@ struct FullScreenImageView: View {
                             .transition(.opacity)
                     }
                 }
-                .padding(.bottom, screenInsets.bottom + (isVideo ? 28 : 0))
+                .padding(.bottom, screenInsets.bottom + (isPlayable ? 28 : 0))
                 .padding(.trailing, screenInsets.trailing)
             }
         }
@@ -1149,26 +1228,30 @@ struct FullScreenImageView: View {
                     Label("Move To...", systemImage: "folder")
                 }
                 Divider()
-                if isVideo {
-                    Button { saveVideoFrame() } label: {
-                        Label("Guardar fotograma (F)", systemImage: "camera")
+                if isPlayable {
+                    if isVideo {
+                        Button { saveVideoFrame() } label: {
+                            Label("Guardar fotograma (F)", systemImage: "camera")
+                        }
+                        Button { copyVideoFrame() } label: {
+                            Label("Copiar fotograma (⌘C)", systemImage: "doc.on.doc")
+                        }
+                        Divider()
                     }
-                    Button { copyVideoFrame() } label: {
-                        Label("Copiar fotograma (⌘C)", systemImage: "doc.on.doc")
-                    }
-                    Divider()
                     Button { videoReview.markIn() } label: { Text("Marcar entrada (I)") }
                     Button { videoReview.markOut() } label: { Text("Marcar salida (O)") }
                     if videoReview.hasMarks {
-                        Button { videoReview.clearMarks() } label: { Text("Borrar marcas (X)") }
+                        Button { videoReview.clearMarks() } label: { Text("Borrar marcas (⌥X)") }
                         Button { exportVideoRange(reencode: false) } label: {
                             Label("Exportar tramo sin recomprimir (E)", systemImage: "scissors")
                         }
-                        Button { exportVideoRange(reencode: true) } label: { Text("Exportar tramo recomprimido (⇧E)") }
+                        if isVideo {
+                            Button { exportVideoRange(reencode: true) } label: { Text("Exportar tramo recomprimido (⇧E)") }
+                        }
                     }
                     Divider()
                 }
-                if !isVideo {
+                if !isPlayable {
                 Button { session.openWithKrita(url) } label: {
                     Label("Open with Krita", systemImage: "paintpalette")
                 }
@@ -1204,7 +1287,13 @@ struct FullScreenImageView: View {
     // MARK: - Modo recorte
 
     private func enterCropMode() {
-        guard !isVideo else { return }
+        guard !isPlayable else { return }
+        // Guardar el recorte aplanaría el archivo y se perderían las capas.
+        guard url.pathExtension.lowercased() != "psd" else {
+            showNotification("⚠️ Los PSD no se pueden recortar aquí: se perderían las capas")
+            NSSound.beep()
+            return
+        }
         guard gifFrames == nil else {
             showNotification("⚠️ Animated GIFs cannot be cropped")
             NSSound.beep()
@@ -1244,22 +1333,10 @@ struct FullScreenImageView: View {
             let isOption = flags.contains(.option)
             let isControl = flags.contains(.control)
 
-            // Video: ⇧←/⇧→ saltan 2 s; , y . avanzan fotograma a fotograma
-            if !isCommand && !isOption && !isControl
-                && FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) {
-                let isShift = flags.contains(.shift)
-                if self.handleVideoReviewKey(event, isShift: isShift) { return nil }
-                switch event.keyCode {
-                case 123 where isShift, 124 where isShift:
-                    self.skipVideo(by: event.keyCode == 123 ? -2 : 2)
-                    return nil
-                case 43, 47: // , y .
-                    self.videoPlayer.pause()
-                    self.videoPlayer.currentItem?.step(byCount: event.keyCode == 43 ? -1 : 1)
-                    return nil
-                default:
-                    break
-                }
+            // Video y audio: transporte y marcas
+            let playbackTarget = self.session?.fullScreenImageURL ?? self.url
+            if FileItem.isPlayableURL(playbackTarget) && self.handlePlaybackKey(event, target: playbackTarget) {
+                return nil
             }
 
             // Navegación con flechas, Escape o 'c' sin modificadores de comando/opción/control
@@ -1274,33 +1351,31 @@ struct FullScreenImageView: View {
                 case 53: // Escape
                     self.onClose()
                     return nil
-                case 46, 0, 1: // M: sonido, A: ajustes, S: velocidad (solo video)
-                    guard FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) else { break }
-                    if event.keyCode == 46 {
-                        self.toggleMute()
-                    } else if event.keyCode == 0 {
-                        self.showUI = true
-                        self.showVideoControls.toggle()
-                    } else {
-                        self.cycleVideoSpeed()
-                    }
-                    return nil
                 case 8: // Tecla 'c'
                     self.enterCropMode()
                     return nil
-                case 49: // Barra espaciadora: pausa/reproduce en video, cierra en imagen
-                    if FileItem.isVideoURL(self.session?.fullScreenImageURL ?? self.url) {
-                        if self.videoPlayer.timeControlStatus == .paused {
-                            self.videoPlayer.play()
-                        } else {
-                            self.videoPlayer.pause()
-                        }
-                        return nil
-                    }
+                case 49: // Barra espaciadora: cierra en imagen
                     self.onClose()
+                    return nil
+                case 100: // F8 - abrir en Photoshop
+                    if event.isARepeat { return nil }
+                    let targetURL = self.session?.fullScreenImageURL ?? self.url
+                    if !FileItem.isPlayableURL(targetURL) {
+                        self.session?.openWithPhotoshop(targetURL)
+                    }
                     return nil
                 case 99: // F3 - Copiar prompt pp13 de ComfyUI
                     self.copyPP13Prompt()
+                    return nil
+                case 120: // F2 - Mover al otro panel en Split View
+                    if event.isARepeat { return nil }
+                    if let onMoveToOtherPane = self.onMoveToOtherPane {
+                        onMoveToOtherPane(self.session?.fullScreenImageURL ?? self.url) { message in
+                            self.showNotification(message)
+                        }
+                    } else {
+                        self.showNotification("⚠️ Abre el segundo panel para mover con F2")
+                    }
                     return nil
                 case 122: // F1 - Copiar al otro panel en Split View
                     if let onCopyToOtherPane = self.onCopyToOtherPane {
@@ -1314,6 +1389,12 @@ struct FullScreenImageView: View {
                     break
                 }
             } else if isCommand && !isOption && !isControl {
+                if event.charactersIgnoringModifiers?.lowercased() == "z" && !flags.contains(.shift) {
+                    if !event.isARepeat {
+                        self.onUndoMove? { message in self.showNotification(message) }
+                    }
+                    return nil
+                }
                 if event.keyCode == 13 { // ⌘W
                     self.onClose()
                     return nil
@@ -1356,8 +1437,8 @@ struct FullScreenImageView: View {
 
     private func loadImage(from url: URL) {
         loader.cancel()
-        // El video lo carga VideoPlayerView
-        guard !FileItem.isVideoURL(url) else { return }
+        // Video y audio los carga VideoPlayerView
+        guard !FileItem.isPlayableURL(url) else { return }
         // Downsampling adaptativo a resolución de pantalla (optimiza RAM y latencia sin perder calidad)
         let screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1920, height: 1080)
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
@@ -2054,105 +2135,24 @@ extension EnvironmentValues {
     }
 }
 
-class ContextMenuHandler: NSObject {
-    var session: BrowserSession?
-    var sidebarManager: SidebarManager?
-    var crossPaneAction: (() -> Void)?
+/// Destino de los elementos del menú contextual: cada uno lleva su comando en `representedObject`.
+final class ContextMenuHandler: NSObject {
+    private let run: (CommandID) -> Void
 
-    @objc func sortByName() {
-        DispatchQueue.main.async {
-            self.session?.currentSortOrder = .name
-        }
+    init(run: @escaping (CommandID) -> Void) { self.run = run }
+
+    func item(_ id: CommandID, title: String? = nil) -> NSMenuItem {
+        let title = title ?? AppCommand.all.first { $0.id == id }?.title ?? id.rawValue
+        let item = NSMenuItem(title: title, action: #selector(perform(item:)), keyEquivalent: "")
+        item.representedObject = id
+        item.target = self
+        return item
     }
-    @objc func sortByDate() {
-        DispatchQueue.main.async {
-            self.session?.currentSortOrder = .date
-        }
-    }
-    @objc func sortBySize() {
-        DispatchQueue.main.async {
-            self.session?.currentSortOrder = .size
-        }
-    }
-    @objc func createNewFolder() {
-        DispatchQueue.main.async {
-            self.session?.createNewFolder()
-        }
-    }
-    @objc func newFolderWithSelection() {
-        DispatchQueue.main.async {
-            self.session?.createNewFolderWithSelection()
-        }
-    }
-    @objc func renameSelected() {
-        DispatchQueue.main.async {
-            self.session?.renameSelected()
-        }
-    }
-    @objc func deleteSelected() {
-        DispatchQueue.main.async {
-            self.session?.deleteSelectedItem()
-        }
-    }
-    @objc func selectAll() {
-        DispatchQueue.main.async {
-            self.session?.selectAllItems()
-        }
-    }
-    @objc func selectAllWithFolders() {
-        DispatchQueue.main.async {
-            self.session?.selectAllItemsAndFolders()
-        }
-    }
-    @objc func openWithKrita() {
-        DispatchQueue.main.async {
-            guard let url = self.session?.activeItemURL else { return }
-            self.session?.openWithKrita(url)
-        }
-    }
-    @objc func openWithLightroom() {
-        DispatchQueue.main.async {
-            guard let url = self.session?.activeItemURL else { return }
-            self.session?.openWithLightroom(url)
-        }
-    }
-    @objc func openWithPhotoshop() {
-        DispatchQueue.main.async {
-            guard let url = self.session?.activeItemURL else { return }
-            self.session?.openWithPhotoshop(url)
-        }
-    }
-    @objc func findInFinder() {
-        DispatchQueue.main.async {
-            guard let url = self.session?.activeItemURL else { return }
-            self.session?.findInFinder(url)
-        }
-    }
-    @objc func openTerminal() {
-        DispatchQueue.main.async {
-            guard let session = self.session else { return }
-            let activeFolder = session.folderContents.first { $0.url == session.activeItemURL && $0.isDirectory }?.url
-            guard let folder = activeFolder ?? session.currentFolderURL else { return }
-            TerminalLauncher.open(at: folder)
-        }
-    }
-    @objc func compare() {
-        DispatchQueue.main.async {
-            guard let session = self.session else { return }
-            let urls = Array(session.selectedItemURLs)
-                .filter { url in session.folderContents.first(where: { $0.url == url })?.isDirectory == false }
-            if urls.count == 2 {
-                session.compareImageURLs = urls
-            }
-        }
-    }
-    @objc func compareCrossPane() {
-        DispatchQueue.main.async { self.crossPaneAction?() }
-    }
-    @objc func undoLastAction() {
-        DispatchQueue.main.async {
-            self.session?.undoLastAction()
-        }
+
+    @objc private func perform(item: NSMenuItem) {
+        guard let id = item.representedObject as? CommandID else { return }
+        // El menú debe terminar de cerrarse antes de abrir un diálogo.
+        DispatchQueue.main.async { self.run(id) }
     }
 }
 
@@ -2305,6 +2305,27 @@ struct WorkspaceView: View {
         }
     }
 
+    private func moveURLToOtherPane(_ imageURL: URL, from sourceSession: BrowserSession, to destSession: BrowserSession, notify: @escaping (String) -> Void) {
+        guard isSplitViewEnabled else {
+            notify("⚠️ Abre el segundo panel para mover con F2")
+            return
+        }
+        guard let sourceFolder = sourceSession.currentFolderURL,
+              let destFolder = destSession.currentFolderURL else {
+            notify("⚠️ Selecciona una carpeta en el otro panel")
+            return
+        }
+        if sourceFolder.standardizedFileURL.path == destFolder.standardizedFileURL.path {
+            notify("⚠️ Origen y destino son la misma carpeta")
+            return
+        }
+        let manager = self.sidebarManager
+        sourceSession.moveViewedPhoto(imageURL, to: destFolder) { message in
+            destSession.reloadCurrentFolder(sidebarManager: manager)
+            notify(message)
+        }
+    }
+
     private func moveSelectionToOtherPane(direction: ActivePane, isCopy: Bool = false) {
         guard isSplitViewEnabled else { return }
 
@@ -2381,195 +2402,179 @@ struct WorkspaceView: View {
     @State private var eventMonitor = EventMonitor()
 
     private func setupKeyboardMonitor() {
-        if !eventMonitor.isInstalled {
-            eventMonitor.install(.keyDown) { event in
-                let shiftPressed = event.modifierFlags.contains(.shift)
-                let commandPressed = event.modifierFlags.contains(.command)
-                let controlPressed = event.modifierFlags.contains(.control)
-                let optionPressed = event.modifierFlags.contains(.option)
-                
-                // Delegar Ctrl+Tab y Ctrl+Shift+Tab al monitor de nivel ventana (ContentView)
-                if controlPressed && !commandPressed && !optionPressed && event.keyCode == 48 {
-                    return event
-                }
+        guard !eventMonitor.isInstalled else { return }
+        eventMonitor.install(.keyDown) { event in handleKeyDown(event) ? nil : event }
+    }
 
-                // If a filter text field is focused, do not intercept keyboard events at all,
-                // except for F3 (keycode 99) and Tab (keycode 48) which resign focus.
-                if focusedField == .filterInputLeft || focusedField == .filterInputRight {
-                    if event.keyCode == 48 && !controlPressed {
-                        focusedField = nil
-                        NSApp.keyWindow?.makeFirstResponder(NSApp.keyWindow?.contentView)
-                        return nil // consume event
-                    }
-                    if event.keyCode != 99 {
-                        return event
-                    }
-                }
+    /// Todo el teclado de la cuadrícula. Devuelve `false` si la tecla no es suya.
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(KeyChord.relevantModifiers)
 
-                // Allow normal typing/navigation in text input fields (e.g. rename textfields, filter textfields)
-                if let responder = NSApp.keyWindow?.firstResponder {
-                    let responderClassName = String(describing: type(of: responder))
-                    if responderClassName.contains("Text") {
-                        if event.keyCode != 99 {
-                            return event
-                        }
-                    }
-                }
+        // Diálogos, hojas y el visor manejan su propio teclado: ↵, espacio o ⌫ no deben llegar a los archivos.
+        let window = event.window ?? NSApp.keyWindow
+        if NSApp.modalWindow != nil || window is NSPanel || window?.attachedSheet != nil || window?.sheetParent != nil ||
+            (window != nil && window === ImmersiveWindowController.shared.window) {
+            return false
+        }
 
-                // Do not intercept grid navigation or file operations if an immersive view, sheet, or settings is active
-                if self.isShowingSettings || self.session.isShowingProperties || self.sessionRight.isShowingProperties ||
-                   self.session.fullScreenImageURL != nil || self.sessionRight.fullScreenImageURL != nil || 
-                   self.session.compareImageURLs != nil || self.sessionRight.compareImageURLs != nil {
-                    return event
-                }
-                
-                if commandPressed, let chars = event.charactersIgnoringModifiers?.lowercased() {
-                    if chars == "v" {
-                        // ⌘⌥V (convención Finder) o ⌘⇧V mueven; ⌘V copia
-                        let movePressed = shiftPressed || event.modifierFlags.contains(.option)
-                        let target = activeSession()
-                        let other = (target === session) ? sessionRight : session
-                        target.pasteFromClipboard(move: movePressed) {
-                            if isSplitViewEnabled { other.reloadCurrentFolder(sidebarManager: sidebarManager) }
-                        }
-                        return nil
-                    } else if chars == "c" {
-                        activeSession().copySelectedItemToClipboard()
-                        return nil
-                    } else if chars == "/" {
-                        showContextMenu()
-                        return nil
-                    } else if chars == "z" {
-                        activeSession().undoLastAction()
-                        return nil
-                    } else if chars == "r" && !shiftPressed && !optionPressed && !controlPressed {
-                        reloadActivePane()
-                        return nil
-                    } else if chars == "g" && shiftPressed && !optionPressed && !controlPressed {
-                        promptGoToPath()
-                        return nil
-                    } else if !shiftPressed && !optionPressed && !controlPressed {
-                        // Mismos atajos que el Finder
-                        switch chars {
-                        case "f":
-                            presentFilter()
-                            return nil
-                        case "d":
-                            // Mantener la tecla no debe crear copias en cadena
-                            if !event.isARepeat { activeSession().duplicateSelected() }
-                            return nil
-                        case "i":
-                            activeSession().showPropertiesOfSelection()
-                            return nil
-                        default:
-                            break
-                        }
-                    }
-                }
+        // En el filtro, Tab devuelve el teclado a la cuadrícula.
+        if focusedField != nil && event.keyCode == 48 && !modifiers.contains(.control) {
+            focusedField = nil
+            window?.makeFirstResponder(window?.contentView)
+            return true
+        }
 
-                // ⌥←/⌥→ mueve la selección al otro panel; agregando ⌘ la copia.
-                // Se maneja aquí (y no con .keyboardShortcut) porque SwiftUI no
-                // intercepta de forma confiable flechas con varios modificadores.
-                if optionPressed, event.keyCode == 123 || event.keyCode == 124 {
-                    if isSplitViewEnabled {
-                        let direction: ActivePane = (event.keyCode == 124) ? .right : .left
-                        moveSelectionToOtherPane(direction: direction, isCopy: commandPressed)
-                    }
-                    return nil
-                }
+        if isShowingSettings || crossPaneCompareURLs != nil || [session, sessionRight].contains(where: {
+            $0.isShowingProperties || $0.fullScreenImageURL != nil || $0.compareImageURLs != nil
+        }) {
+            return false
+        }
 
-                if commandPressed && !optionPressed {
-                    if shiftPressed {
-                        if event.keyCode == 126 { // Up arrow
-                            activeSession().navigateToFirst()
-                            return nil
-                        } else if event.keyCode == 125 { // Down arrow
-                            activeSession().navigateToLast()
-                            return nil
-                        }
-                    } else {
-                        if event.keyCode == 126 { // Up arrow
-                            activeSession().navigateUp()
-                            return nil
-                        } else if !controlPressed && (event.keyCode == 36 || event.keyCode == 76) { // ⌘↩ / ⌘Enter - renombrar
-                            activeSession().renameSelected()
-                            return nil
-                        } else if event.keyCode == 33 { // [ bracket - atrás
-                            activeSession().goBack()
-                            return nil
-                        } else if event.keyCode == 30 { // ] bracket - adelante
-                            activeSession().goForward()
-                            return nil
-                        } else if event.keyCode == 123 { // Left arrow
-                            if activeSession().fullScreenImageURL == nil {
-                                activeSession().goBack()
-                                return nil
-                            }
-                        } else if event.keyCode == 124 { // Right arrow
-                            if activeSession().fullScreenImageURL == nil {
-                                activeSession().goForward()
-                                return nil
-                            }
-                        }
-                    }
+        let command = AppCommand.matching(event)
+        let isTyping = focusedField != nil || window?.firstResponder is NSText
+        if isTyping && command?.worksWhileTyping != true { return false }
+
+        // Escribir un nombre salta a ese archivo. Va antes que los comandos porque el espacio
+        // también abre; ":" no puede aparecer en un nombre, así que queda libre para la consola.
+        if !isTyping, command?.id != .console, modifiers.subtracting(.shift).isEmpty,
+           let characters = event.charactersIgnoringModifiers, characters.count == 1 {
+            let typeable = CharacterSet.alphanumerics.union(.punctuationCharacters).union(.symbols)
+                .union(CharacterSet(charactersIn: " "))
+            if characters.rangeOfCharacter(from: typeable) != nil, activeSession().typeSelect(characters) { return true }
+        }
+
+        guard let command else { return false }
+        if command.id == .clearConsole && !activeSession().console.hasContent { return false }
+        // Mantener la tecla presionada no debe repetir copias, borrados ni diálogos.
+        if event.isARepeat && !command.repeats { return true }
+        if command.needsSplit && !isSplitViewEnabled { return true }
+        perform(command.id, extendingSelection: modifiers.contains(.shift))
+        return true
+    }
+
+    /// Punto único de ejecución de los comandos de la cuadrícula, siempre sobre el panel activo.
+    private func perform(_ id: CommandID, extendingSelection: Bool = false) {
+        let target = activeSession()
+        let otherPane: ActivePane = activePane == .left ? .right : .left
+
+        switch id {
+        case .console: target.console.focus()
+        case .clearConsole: target.console.clear()
+
+        case .openFolder: isShowingFolderPicker = true
+        case .selectAll: target.selectAllItems()
+        case .selectAllWithFolders: target.selectAllItemsAndFolders()
+        case .copy: target.copySelectedItemToClipboard()
+        case .paste, .pasteMove:
+            // ⌘⌥V (convención Finder) o ⌘⇧V mueven; ⌘V copia
+            let other = (target === session) ? sessionRight : session
+            target.pasteFromClipboard(move: id == .pasteMove) {
+                if isSplitViewEnabled { other.reloadCurrentFolder(sidebarManager: sidebarManager) }
+            }
+        case .delete: target.deleteSelectedItem()
+        case .undo: target.undoLastAction()
+        case .newFolder: target.createNewFolder()
+        case .newFolderWithSelection: target.createNewFolderWithSelection()
+        case .rename: target.renameSelected()
+        case .filter: presentFilter()
+        case .toggleFilter:
+            if target.filterText.isEmpty {
+                target.isFilterBarPresented.toggle()
+            } else {
+                target.filterText = ""
+                target.isFilterBarPresented = false
+            }
+        case .duplicate: target.duplicateSelected()
+        case .properties: target.showPropertiesOfSelection()
+        case .contextMenu: showContextMenu()
+        case .mountServer: mountConfiguredServer()
+        case .reload: reloadActivePane()
+        case .compare:
+            let urls = target.folderContents
+                .filter { !$0.isDirectory && target.selectedItemURLs.contains($0.url) }.map(\.url)
+            if urls.count == 2 { target.compareImageURLs = urls }
+        case .sortByName: target.currentSortOrder = .name
+        case .sortByDate: target.currentSortOrder = .date
+        case .sortBySize: target.currentSortOrder = .size
+        case .toggleOtherFiles: toggleOtherFiles()
+        case .toggleList: target.viewMode = target.viewMode == .grid ? .list : .grid
+        case .clearMemory: clearApplicationMemory()
+        case .settings: isShowingSettings = true
+
+        case .krita: if let url = target.activeItemURL { target.openWithKrita(url) }
+        case .lightroom: if let url = target.activeItemURL { target.openWithLightroom(url) }
+        case .photoshop: if let url = target.activeItemURL { target.openWithPhotoshop(url) }
+        case .finder: if let url = target.activeItemURL { target.findInFinder(url) }
+        case .terminal:
+            let activeFolder = target.folderContents.first { $0.url == target.activeItemURL && $0.isDirectory }?.url
+            if let folder = activeFolder ?? target.currentFolderURL { TerminalLauncher.open(at: folder) }
+
+        case .moveUp: target.handleUpArrow(shift: extendingSelection)
+        case .moveDown: target.handleDownArrow(shift: extendingSelection)
+        case .moveLeft: target.handleLeftArrow(shift: extendingSelection)
+        case .moveRight: target.handleRightArrow(shift: extendingSelection)
+        case .open: target.handleEnter()
+        case .parentFolder: target.navigateUp()
+        case .back: target.goBack()
+        case .forward: target.goForward()
+        case .goToPath: promptGoToPath()
+        case .first: target.navigateToFirst()
+        case .last: target.navigateToLast()
+
+        case .toggleSplit: toggleSplitView()
+        case .switchPane: activePane = otherPane
+        case .swapPanes: swapSplitPanes()
+        case .copyToOther: moveSelectionToOtherPane(direction: otherPane, isCopy: true)
+        case .moveToOtherOrRename:
+            if isSplitViewEnabled { moveSelectionToOtherPane(direction: otherPane) } else { target.renameSelected() }
+        case .moveToLeft: moveSelectionToOtherPane(direction: .left)
+        case .moveToRight: moveSelectionToOtherPane(direction: .right)
+        case .copyToLeft: moveSelectionToOtherPane(direction: .left, isCopy: true)
+        case .copyToRight: moveSelectionToOtherPane(direction: .right, isCopy: true)
+        case .compareAcross: if let urls = crossPaneSelectedImages { crossPaneCompareURLs = urls }
+        }
+    }
+
+    private var consoleHost: ConsoleHost {
+        ConsoleHost(
+            run: { command in
+                if command.needsSplit && !isSplitViewEnabled {
+                    activeSession().showNotification("⚠️ Split View no está activo")
+                } else {
+                    perform(command.id)
                 }
-                
-                if !commandPressed && !optionPressed && !controlPressed {
-                    switch event.keyCode {
-                    case 48: // Tab
-                        if isSplitViewEnabled {
-                            activePane = (activePane == .left) ? .right : .left
-                        }
-                        return nil // consume event
-                    case 122: // F1 key
-                        if isSplitViewEnabled {
-                            let targetPane: ActivePane = (activePane == .left) ? .right : .left
-                            moveSelectionToOtherPane(direction: targetPane, isCopy: true)
-                        }
-                        return nil // consume event
-                    case 120: // F2 key
-                        if isSplitViewEnabled {
-                            let targetPane: ActivePane = (activePane == .left) ? .right : .left
-                            moveSelectionToOtherPane(direction: targetPane, isCopy: false)
-                        } else {
-                            activeSession().renameSelected()
-                        }
-                        return nil // consume event
-                    case 99: // F3 key
-                        let activeSess = activeSession()
-                        if !activeSess.filterText.isEmpty {
-                            activeSess.filterText = ""
-                            activeSess.isFilterBarPresented = false
-                        } else {
-                            activeSess.isFilterBarPresented.toggle()
-                        }
-                        return nil // consume event
-                    case 123: // Left arrow
-                        activeSession().handleLeftArrow(shift: shiftPressed)
-                        return nil // consume event
-                    case 124: // Right arrow
-                        activeSession().handleRightArrow(shift: shiftPressed)
-                        return nil
-                    case 125: // Down arrow
-                        activeSession().handleDownArrow(shift: shiftPressed)
-                        return nil
-                    case 126: // Up arrow
-                        activeSession().handleUpArrow(shift: shiftPressed)
-                        return nil
-                    default:
-                        if let chars = event.charactersIgnoringModifiers, chars.count == 1 {
-                            let allowedCharacterSet = CharacterSet.alphanumerics
-                                .union(.punctuationCharacters).union(.symbols).union(CharacterSet(charactersIn: " "))
-                            if chars.rangeOfCharacter(from: allowedCharacterSet) != nil,
-                               activeSession().typeSelect(chars) {
-                                return nil
-                            }
-                        }
-                        break
-                    }
+            },
+            go: { go(to: $0, in: activeSession()) },
+            didTransfer: { folder in
+                for pane in isSplitViewEnabled ? [session, sessionRight] : [session]
+                where pane.currentFolderURL?.standardizedFileURL.path == folder.standardizedFileURL.path {
+                    pane.reloadCurrentFolder(sidebarManager: sidebarManager)
                 }
-                
-                return event
+            }
+        )
+    }
+
+    private func go(to destination: PathDestination, in target: BrowserSession) {
+        if target === sessionRight { sidebarSelectionRight = nil } else { sidebarSelection = nil }
+        target.go(to: destination)
+    }
+
+    private func toggleOtherFiles() {
+        let newValue = !session.showAllFiles
+        session.showAllFiles = newValue
+        session.reloadCurrentFolder(sidebarManager: sidebarManager)
+        sessionRight.showAllFiles = newValue
+        if isSplitViewEnabled {
+            sessionRight.reloadCurrentFolder(sidebarManager: sidebarManager)
+        }
+    }
+
+    private func toggleSplitView() {
+        withAnimation {
+            isSplitViewEnabled.toggle()
+            if isSplitViewEnabled, let url = session.currentFolderURL {
+                sidebarSelectionRight = url
+                sessionRight.loadFolder(url: url, sidebarManager: sidebarManager)
             }
         }
     }
@@ -2586,8 +2591,7 @@ struct WorkspaceView: View {
                 target.showNotification("⚠️ No es una ruta de archivo válida")
                 return
             }
-            if target === sessionRight { sidebarSelectionRight = nil } else { sidebarSelection = nil }
-            target.go(to: destination)
+            go(to: destination, in: target)
         }
     }
 
@@ -2660,93 +2664,61 @@ struct WorkspaceView: View {
 
     private func showContextMenu() {
         let session = activeSession()
-        let handler = ContextMenuHandler()
-        handler.session = session
-        handler.sidebarManager = sidebarManager
-        handler.crossPaneAction = {
-            if let urls = self.crossPaneSelectedImages {
-                self.crossPaneCompareURLs = urls
-            }
-        }
+        let handler = ContextMenuHandler { perform($0) }
 
         let menu = NSMenu()
 
-        // Sort options
         let sortMenu = NSMenu()
-        sortMenu.addItem(withTitle: "Name", action: #selector(ContextMenuHandler.sortByName), keyEquivalent: "").target = handler
-        sortMenu.addItem(withTitle: "Date", action: #selector(ContextMenuHandler.sortByDate), keyEquivalent: "").target = handler
-        sortMenu.addItem(withTitle: "Size", action: #selector(ContextMenuHandler.sortBySize), keyEquivalent: "").target = handler
-
+        sortMenu.addItem(handler.item(.sortByName, title: "Name"))
+        sortMenu.addItem(handler.item(.sortByDate, title: "Date"))
+        sortMenu.addItem(handler.item(.sortBySize, title: "Size"))
         let sortItem = NSMenuItem(title: "Sort By", action: nil, keyEquivalent: "")
         sortItem.submenu = sortMenu
         menu.addItem(sortItem)
+        menu.addItem(.separator())
 
-        menu.addItem(NSMenuItem.separator())
-
-        // Undo option (only if available)
         if session.canUndo, let lastAction = session.undoHistory.last {
-            let undoItem = NSMenuItem(
-                title: "Undo: \(lastAction.actionDescription)",
-                action: #selector(ContextMenuHandler.undoLastAction),
-                keyEquivalent: ""
-            )
-            undoItem.target = handler
-            menu.addItem(undoItem)
-            menu.addItem(NSMenuItem.separator())
+            menu.addItem(handler.item(.undo, title: "Undo: \(lastAction.actionDescription)"))
+            menu.addItem(.separator())
         }
 
-        // Basic options
-        menu.addItem(withTitle: "New Folder", action: #selector(ContextMenuHandler.createNewFolder), keyEquivalent: "").target = handler
-
+        menu.addItem(handler.item(.newFolder, title: "New Folder"))
         if !session.selectedItemURLs.isEmpty {
-            menu.addItem(withTitle: "New Folder with Selection (\(session.selectedItemURLs.count) items)", action: #selector(ContextMenuHandler.newFolderWithSelection), keyEquivalent: "").target = handler
+            menu.addItem(handler.item(.newFolderWithSelection, title: "New Folder with Selection (\(session.selectedItemURLs.count) items)"))
         }
 
-        // Check if there's an active item
-        if let activeItem = session.activeItemURL,
-           let item = session.folderContents.first(where: { $0.url == activeItem }) {
-
-            menu.addItem(NSMenuItem.separator())
-
-            // Folder-specific options
+        if let item = session.folderContents.first(where: { $0.url == session.activeItemURL }) {
+            menu.addItem(.separator())
             if item.isDirectory {
                 menu.addItem(withTitle: "Add to Bookmarks", action: nil, keyEquivalent: "")
-            }
-
-            // Image-specific options
-            if !item.isDirectory {
-                menu.addItem(NSMenuItem.separator())
-                menu.addItem(withTitle: "Open with Krita", action: #selector(ContextMenuHandler.openWithKrita), keyEquivalent: "").target = handler
-                menu.addItem(withTitle: "Open with Lightroom", action: #selector(ContextMenuHandler.openWithLightroom), keyEquivalent: "").target = handler
-                menu.addItem(withTitle: "Open with Photoshop", action: #selector(ContextMenuHandler.openWithPhotoshop), keyEquivalent: "").target = handler
+            } else {
+                menu.addItem(handler.item(.krita))
+                menu.addItem(handler.item(.lightroom))
+                menu.addItem(handler.item(.photoshop))
             }
         }
 
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "Find in Finder", action: #selector(ContextMenuHandler.findInFinder), keyEquivalent: "").target = handler
-        menu.addItem(withTitle: "Abrir Terminal aquí", action: #selector(ContextMenuHandler.openTerminal), keyEquivalent: "").target = handler
-        menu.addItem(withTitle: "Rename", action: #selector(ContextMenuHandler.renameSelected), keyEquivalent: "").target = handler
-        menu.addItem(withTitle: "Delete", action: #selector(ContextMenuHandler.deleteSelected), keyEquivalent: "").target = handler
+        menu.addItem(.separator())
+        menu.addItem(handler.item(.finder))
+        menu.addItem(handler.item(.terminal))
+        menu.addItem(handler.item(.rename, title: "Rename"))
+        menu.addItem(handler.item(.delete, title: "Delete"))
 
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "Select All Items", action: #selector(ContextMenuHandler.selectAll), keyEquivalent: "").target = handler
-        menu.addItem(withTitle: "Select All (Items & Folders)", action: #selector(ContextMenuHandler.selectAllWithFolders), keyEquivalent: "").target = handler
+        menu.addItem(.separator())
+        menu.addItem(handler.item(.selectAll))
+        menu.addItem(handler.item(.selectAllWithFolders))
 
         if session.selectedItemURLs.count == 2 &&
            session.selectedItemURLs.allSatisfy({ url in
                session.folderContents.first(where: { $0.url == url })?.isDirectory == false
            }) {
-            menu.addItem(NSMenuItem.separator())
-            let compareItem = NSMenuItem(title: "Compare", action: #selector(ContextMenuHandler.compare), keyEquivalent: "")
-            compareItem.target = handler
-            menu.addItem(compareItem)
+            menu.addItem(.separator())
+            menu.addItem(handler.item(.compare))
         }
 
         if crossPaneSelectedImages != nil {
-            menu.addItem(NSMenuItem.separator())
-            let crossItem = NSMenuItem(title: "Compare (Left vs Right)", action: #selector(ContextMenuHandler.compareCrossPane), keyEquivalent: "")
-            crossItem.target = handler
-            menu.addItem(crossItem)
+            menu.addItem(.separator())
+            menu.addItem(handler.item(.compareAcross))
         }
 
         let screenPoint = NSEvent.mouseLocation
@@ -2811,100 +2783,6 @@ struct WorkspaceView: View {
         }
     }
 
-    private var shortcutsGroup: some View {
-        Group {
-            Button(action: {
-                if isSplitViewEnabled {
-                    activePane = (activePane == .left) ? .right : .left
-                }
-            }) { Text("") }
-                .keyboardShortcut(.tab, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-
-            Button(action: { activeSession().handleUpArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
-                .keyboardShortcut(.upArrow, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().handleDownArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
-                .keyboardShortcut(.downArrow, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().handleLeftArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
-                .keyboardShortcut(.leftArrow, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().handleRightArrow(shift: NSEvent.modifierFlags.contains(.shift)) }) { Text("") }
-                .keyboardShortcut(.rightArrow, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().handleEnter() }) { Text("") }
-                .keyboardShortcut(.space, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().handleEnter() }) { Text("") }
-                .keyboardShortcut(.return, modifiers: [])
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().handleEnter() }) { Text("") }
-                .keyboardShortcut(.downArrow, modifiers: [.command])
-                .opacity(0)
-                .focusable(false)
-                
-
-            Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
-                .keyboardShortcut(KeyEquivalent("\u{7F}"), modifiers: []) // Backspace
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
-                .keyboardShortcut(KeyEquivalent("\u{7F}"), modifiers: [.command]) // Cmd + Backspace
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
-                .keyboardShortcut(.delete, modifiers: []) // Forward Delete
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().deleteSelectedItem() }) { Text("") }
-                .keyboardShortcut(.delete, modifiers: [.command]) // Cmd + Forward Delete
-                .opacity(0)
-                .focusable(false)
-                
-            Button(action: { activeSession().selectAllItems() }) { Text("") }
-                .keyboardShortcut("a", modifiers: [.command])
-                .opacity(0)
-                .focusable(false)
-
-            Button(action: { activeSession().selectAllItemsAndFolders() }) { Text("") }
-                .keyboardShortcut("a", modifiers: [.command, .control])
-                .opacity(0)
-                .focusable(false)
-
-            Button(action: { activeSession().createNewFolder() }) { Text("") }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                .opacity(0)
-                .focusable(false)
-
-            Button(action: { mountConfiguredServer() }) { Text("") }
-                .keyboardShortcut("k", modifiers: [.command])
-                .opacity(0)
-                .focusable(false)
-
-            Button(action: { reloadActivePane() }) { Text("") }
-                .keyboardShortcut("r", modifiers: [.command])
-                .opacity(0)
-                .focusable(false)
-        }
-    }
-
     /// Monta el servidor SMB configurado (⌘K, estilo Finder) y navega a él.
     private func mountConfiguredServer() {
         let server = "smb://100.91.194.32/Disk13"
@@ -2955,6 +2833,9 @@ struct WorkspaceView: View {
 
     private var statusBar: some View {
         VStack(spacing: 0) {
+            ConsoleBar(model: activeSession().console, host: consoleHost)
+                .id(ObjectIdentifier(activeSession()))
+                .zIndex(1)
             Divider()
 
             if activeSession().fileOperation.isActive {
@@ -3019,7 +2900,7 @@ struct WorkspaceView: View {
 
                     Spacer()
 
-                    Text("\(activeSession().imageItems.count) images" + (activeSession().videoCount > 0 ? " | \(activeSession().videoCount) videos" : "") + (activeSession().otherFilesDisplayCount > 0 ? " | \(activeSession().otherFilesDisplayCount) other files" : ""))
+                    Text("\(activeSession().imageItems.count) images" + (activeSession().videoCount > 0 ? " | \(activeSession().videoCount) videos" : "") + (activeSession().audioCount > 0 ? " | \(activeSession().audioCount) audios" : "") + (activeSession().otherFilesDisplayCount > 0 ? " | \(activeSession().otherFilesDisplayCount) other files" : ""))
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                         .padding(.trailing, 8)
@@ -3177,7 +3058,6 @@ struct WorkspaceView: View {
             GeometryReader { mainGeometry in
                 ZStack {
                     browserContent(width: mainGeometry.size.width)
-                    shortcutsGroup
                     notificationOverlay
                 }
                 .safeAreaInset(edge: .bottom) { statusBar }
@@ -3215,6 +3095,15 @@ struct WorkspaceView: View {
                                             onCopyToOtherPane: { imageURL, notify in
                                                 copyURLToOtherPane(imageURL, from: session, to: sessionRight, notify: notify)
                                             },
+                                            onMoveToOtherPane: { imageURL, notify in
+                                                moveURLToOtherPane(imageURL, from: session, to: sessionRight, notify: notify)
+                                            },
+                                            onUndoMove: { notify in
+                                                session.undoViewerMove { message in
+                                                    sessionRight.reloadCurrentFolder(sidebarManager: sidebarManager)
+                                                    notify(message)
+                                                }
+                                            },
                                             session: session)
                     }
                 } else { ImmersiveWindowController.shared.hide() }
@@ -3237,6 +3126,15 @@ struct WorkspaceView: View {
                                             },
                                             onCopyToOtherPane: { imageURL, notify in
                                                 copyURLToOtherPane(imageURL, from: sessionRight, to: session, notify: notify)
+                                            },
+                                            onMoveToOtherPane: { imageURL, notify in
+                                                moveURLToOtherPane(imageURL, from: sessionRight, to: session, notify: notify)
+                                            },
+                                            onUndoMove: { notify in
+                                                sessionRight.undoViewerMove { message in
+                                                    session.reloadCurrentFolder(sidebarManager: sidebarManager)
+                                                    notify(message)
+                                                }
                                             },
                                             session: sessionRight)
                     }
@@ -3427,36 +3325,21 @@ struct WorkspaceView: View {
                     }
                     .help("Clear Cache & Free Memory")
                     Button {
-                        let newValue = !session.showAllFiles
-                        session.showAllFiles = newValue
-                        session.reloadCurrentFolder(sidebarManager: sidebarManager)
-                        sessionRight.showAllFiles = newValue
-                        if isSplitViewEnabled {
-                            sessionRight.reloadCurrentFolder(sidebarManager: sidebarManager)
-                        }
+                        toggleOtherFiles()
                     } label: {
                         Label(session.showAllFiles ? "Hide Other Files" : "Show All Files", systemImage: session.showAllFiles ? "eye" : "eye.slash")
                     }
                     .help(session.showAllFiles ? "Show only images" : "Show all file types")
                     Button {
-                        withAnimation {
-                            isSplitViewEnabled.toggle()
-                            if isSplitViewEnabled, let url = session.currentFolderURL {
-                                sidebarSelectionRight = url
-                                sessionRight.loadFolder(url: url, sidebarManager: sidebarManager)
-                            }
-                        }
+                        toggleSplitView()
                     } label: {
                         Label("Split View", systemImage: isSplitViewEnabled ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
                     }
-                    .keyboardShortcut("s", modifiers: [.command])
                     Button {
-                        let pane = activeSession()
-                        pane.viewMode = pane.viewMode == .grid ? .list : .grid
+                        perform(.toggleList)
                     } label: {
                         Label("List View", systemImage: activeSession().viewMode == .list ? "square.grid.2x2" : "list.bullet")
                     }
-                    .keyboardShortcut("l", modifiers: [.command])
                     .help("Alternar lista / cuadrícula del panel activo (⌘L)")
                     Button {
                         swapSplitPanes()
@@ -3468,7 +3351,6 @@ struct WorkspaceView: View {
                     Button { isShowingFolderPicker = true } label: {
                         Label("Select Folder", systemImage: "folder.badge.plus")
                     }
-                    .keyboardShortcut("o", modifiers: [.command])
                     Button { isShowingSettings = true } label: {
                         Label("Settings", systemImage: "gearshape")
                     }

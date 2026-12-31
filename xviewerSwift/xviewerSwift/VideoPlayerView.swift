@@ -232,6 +232,7 @@ struct VideoControlsPanel: View {
 
 /// Barra mínima de reproducción: solo iconos y una línea de progreso.
 struct VideoTransportBar: View {
+    let isAudio: Bool
     let player: AVPlayer
     let isMuted: Bool
     let speed: Float
@@ -253,12 +254,14 @@ struct VideoTransportBar: View {
     var body: some View {
         HStack(spacing: 8) {
             icon(isPlaying ? "pause.fill" : "play.fill", help: "Reproducir / pausar (Espacio)") {
-                if player.timeControlStatus == .paused { player.play() } else { player.pause() }
+                review.togglePlayback()
             }
             time(current)
             scrubber
             time(duration)
-            icon("camera", help: "Guardar fotograma (F)", action: saveFrame)
+            if !isAudio {
+                icon("camera", help: "Guardar fotograma (F)", action: saveFrame)
+            }
             if review.isExporting {
                 ProgressView().controlSize(.mini).frame(width: 22, height: 20)
             } else {
@@ -274,7 +277,9 @@ struct VideoTransportBar: View {
             }
             .buttonStyle(.plain)
             .help("Velocidad (S)")
-            icon("slider.horizontal.3", help: "Ajustes de imagen (A)", action: toggleAdjustments)
+            if !isAudio {
+                icon("slider.horizontal.3", help: "Ajustes de imagen (A)", action: toggleAdjustments)
+            }
         }
         .foregroundColor(.white)
         .padding(.horizontal, 10)

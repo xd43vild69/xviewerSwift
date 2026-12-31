@@ -26,6 +26,10 @@ final class WorkspaceTab: Identifiable, ObservableObject {
     init(id: UUID = UUID()) {
         self.id = id
         setupObservers()
+        session.console.otherFolder = { [weak self] in
+            self.flatMap { $0.isSplitViewEnabled ? $0.sessionRight.currentFolderURL : nil }
+        }
+        sessionRight.console.otherFolder = { [weak self] in self?.session.currentFolderURL }
     }
 
     private func setupObservers() {

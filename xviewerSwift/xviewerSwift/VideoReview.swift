@@ -14,7 +14,9 @@ final class VideoReview: ObservableObject {
     @Published private(set) var outFrame: Int?
     @Published private(set) var isExporting = false
 
-    private var framesPerSecond: Double = 30
+    /// El audio no tiene fotogramas: se marca y avanza a 30 por segundo.
+    private(set) var framesPerSecond: Double = 30
+    var isLooping = true
     private var frameDuration: CMTime { CMTime(seconds: 1 / framesPerSecond, preferredTimescale: Self.timescale) }
     private var frameRateTask: Task<Void, Never>?
     private var rateObserver: AnyCancellable?
@@ -84,6 +86,26 @@ final class VideoReview: ObservableObject {
         rate == rate.rounded() ? "\(Int(rate))×" : "\(rate)×"
     }
 
+    // MARK: - Cabezal
+
+    func togglePlayback() {
+        guard player.timeControlStatus == .paused else { return player.pause() }
+        // Sin repetición se detiene al final: play vuelve a empezar
+        if CMTimeCompare(player.currentTime(), lastFrameOfRange) >= 0 { seek(to: rangeStart) }
+        player.play()
+    }
+
+    func step(frames: Int) {
+        player.pause()
+        let frame = max(frameNumber(at: player.currentTime()) + frames, 0)
+        seek(to: CMTimeMinimum(startTime(ofFrame: frame, offset: Self.edge), unmarkedLastFrame))
+    }
+
+    func goToStart() { seek(to: .zero) }
+    func goToEnd() { seek(to: unmarkedLastFrame) }
+    func goToIn() { if inFrame != nil { seek(to: rangeStart) } }
+    func goToOut() { if outFrame != nil { seek(to: lastFrameOfRange) } }
+
     // MARK: - Tramo
 
     func markIn() {
@@ -100,6 +122,16 @@ final class VideoReview: ObservableObject {
         applyRange()
         // Empieza a repetir el tramo desde ya
         if player.rate != 0 { seek(to: rangeStart) }
+    }
+
+    func clearIn() {
+        inFrame = nil
+        applyRange()
+    }
+
+    func clearOut() {
+        outFrame = nil
+        applyRange()
     }
 
     func clearMarks() {
@@ -158,6 +190,7 @@ final class VideoReview: ObservableObject {
 
     /// Repite el tramo (o el video completo) en la dirección en que venía.
     func didReachEnd() {
+        guard isLooping else { return }
         let rate = lastRate
         let target = rate < 0 ? lastFrameOfRange : rangeStart
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -213,7 +246,7 @@ final class VideoReview: ObservableObject {
         session.timeRange = range
 
         let ext = url.pathExtension.lowercased()
-        let type: AVFileType = ext == "mov" ? .mov : (ext == "m4v" ? .m4v : .mp4)
+        let type: AVFileType = ext == "wav" ? .wav : (ext == "mov" ? .mov : (ext == "m4v" ? .m4v : .mp4))
         let folder = url.deletingLastPathComponent()
         // Oculto mientras se escribe: la cuadrícula no debe mostrar un video a medias.
         let temporary = folder.appendingPathComponent(".xviewer-\(UUID().uuidString).\(ext)")

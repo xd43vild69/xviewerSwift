@@ -242,10 +242,11 @@ struct PaneBrowserView: View {
             Button { session.promptBulkRename() } label: {
                 Label(session.selectedItemURLs.count > 1 ? "Rename \(session.selectedItemURLs.count) Items..." : "Rename All...", systemImage: "pencil.line")
             }
-            if !session.imageItems.isEmpty {
+            // Un filtro no la oculta: reparte la carpeta completa.
+            if !session.allFolderContents.isEmpty || session.otherFileCount > 0 {
                 Divider()
                 Button { session.partitionCurrentFolder() } label: {
-                    Label("Partitioning (100 imgs/folder)", systemImage: "rectangle.split.3x1")
+                    Label("Partitioning (100 files/folder, by name)", systemImage: "rectangle.split.3x1")
                 }
             }
         }

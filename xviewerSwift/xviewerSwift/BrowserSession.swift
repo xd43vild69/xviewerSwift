@@ -103,11 +103,14 @@ struct MovedItem {
 }
 
 enum FileOperationType {
-    case move(items: [MovedItem])
+    /// `createdFolders`: carpetas hechas para la operación; al deshacer se quitan si quedaron vacías.
+    case move(items: [MovedItem], createdFolders: [URL] = [])
     case copy(destinations: [URL])
-    case rename(from: URL, to: URL)
+    case rename(items: [MovedItem])
     case createFolder(folderURL: URL)
-    case delete(source: URL)
+    /// `to` es dónde quedó cada archivo dentro de la Papelera.
+    case delete(items: [MovedItem])
+    case tag(previous: [URL: FinderColor?])
     case overwrite(target: URL, backup: URL)
 }
 
@@ -117,15 +120,20 @@ struct UndoableAction {
 
     var actionDescription: String {
         switch operation {
-        case .move(let items):
+        case .move(let items, _):
             let count = items.count
             return count == 1 ? "Moved '\(items[0].from.lastPathComponent)'" : "Moved \(count) items"
         case .copy(let destinations):
             let count = destinations.count
             return count == 1 ? "Copied '\(destinations[0].lastPathComponent)'" : "Copied \(count) items"
-        case .rename(let from, _): return "Renamed '\(from.lastPathComponent)'"
+        case .rename(let items):
+            let count = items.count
+            return count == 1 ? "Renamed '\(items[0].from.lastPathComponent)'" : "Renamed \(count) items"
         case .createFolder(let url): return "Created '\(url.lastPathComponent)'"
-        case .delete(let source): return "Deleted '\(source.lastPathComponent)'"
+        case .delete(let items):
+            let count = items.count
+            return count == 1 ? "Deleted '\(items[0].from.lastPathComponent)'" : "Deleted \(count) items"
+        case .tag(let previous): return "Tagged \(previous.count) item\(previous.count == 1 ? "" : "s")"
         case .overwrite(let target, _): return "Edited '\(target.lastPathComponent)'"
         }
     }
@@ -162,16 +170,23 @@ class BrowserSession: ObservableObject {
         }
     }
     @Published var isFilterBarPresented: Bool = false
+    /// Consulta escrita en la consola; se suma al filtro de texto.
+    var consoleQuery: FileQuery? {
+        didSet { if oldValue != consoleQuery { updateFilteredFolderContents() } }
+    }
+    /// Estado de la consola de este panel.
+    private(set) lazy var console = ConsoleModel(session: self)
     var allFolderContents: [FileItem] = []
 
     func updateFilteredFolderContents() {
         keepsScrollPosition = false
         let trimmedFilter = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedFilter.isEmpty {
+        if trimmedFilter.isEmpty && consoleQuery == nil {
             self.folderContents = allFolderContents
         } else {
             self.folderContents = allFolderContents.filter { item in
-                item.name.localizedCaseInsensitiveContains(trimmedFilter)
+                (trimmedFilter.isEmpty || item.name.localizedCaseInsensitiveContains(trimmedFilter))
+                    && (consoleQuery?.matches(item) ?? true)
             }
         }
         
@@ -234,6 +249,8 @@ class BrowserSession: ObservableObject {
     @Published var folderHistory: [URL: URL] = [:]
     @Published var compareImageURLs: [URL]? = nil
     @Published private(set) var undoHistory: [UndoableAction] = []
+    private var viewerMoves: [Date: URL] = [:]
+    private var isViewerMoving = false
     @Published private(set) var canUndo: Bool = false
     /// Aumenta cuando un undo ya terminó en disco, para que el otro panel se recargue a tiempo.
     @Published private(set) var completedUndoCount = 0
@@ -307,6 +324,10 @@ class BrowserSession: ObservableObject {
         folderContents.filter { !$0.isDirectory && $0.isVideo }.count
     }
 
+    var audioCount: Int {
+        folderContents.filter { !$0.isDirectory && $0.isAudio }.count
+    }
+
     var otherFilesDisplayCount: Int {
         showAllFiles ? folderContents.filter { !$0.isDirectory && !$0.isMedia }.count : otherFileCount
     }
@@ -344,6 +365,7 @@ class BrowserSession: ObservableObject {
         swap(&self.showAllFiles, &other.showAllFiles)
         swap(&self.filterText, &other.filterText)
         swap(&self.isFilterBarPresented, &other.isFilterBarPresented)
+        console.swapText(with: other.console)
         swap(&self.selectionAnchorURL, &other.selectionAnchorURL)
         swap(&self.hasLoadedFolder, &other.hasLoadedFolder)
         swap(&self.pendingSelection, &other.pendingSelection)
@@ -361,6 +383,7 @@ class BrowserSession: ObservableObject {
         swap(&self.folderHistory, &other.folderHistory)
         swap(&self.compareImageURLs, &other.compareImageURLs)
         swap(&self.undoHistory, &other.undoHistory)
+        swap(&self.viewerMoves, &other.viewerMoves)
         swap(&self.canUndo, &other.canUndo)
         swap(&self.navigationHistory, &other.navigationHistory)
         swap(&self.navigationIndex, &other.navigationIndex)
@@ -657,22 +680,49 @@ class BrowserSession: ObservableObject {
     }
 
     func deleteSelectedItem() {
-        resetClickTracking()
         var targets = self.selectedItemURLs
         if let fsURL = self.fullScreenImageURL { targets.insert(fsURL) }
+        delete(Array(targets))
+    }
+
+    /// Envía los archivos a la Papelera.
+    func delete(_ targets: [URL]) {
+        resetClickTracking()
         guard !targets.isEmpty else { return }
 
-        pendingDeleteURLs = Array(targets)
+        pendingDeleteURLs = targets
         deleteConfirmationCount = targets.count
         performConfirmedDelete()
+    }
+
+    /// Quita de la lista lo ya borrado o movido. El foco se decide aquí y no al pedir la operación, porque
+    /// el usuario pudo moverse mientras tanto: solo cambia si el elemento activo ya no está.
+    private func removeFromList(_ removed: Set<URL>, preferPrevious: Bool = false) {
+        // Si ya se abrió otra carpeta, su selección no se toca.
+        guard allFolderContents.contains(where: { removed.contains($0.url) }) else { return }
+
+        let current = fullScreenImageURL ?? activeItemURL
+        let isCurrentRemoved = current.map(removed.contains) ?? false
+        // La vecina se busca antes de quitar nada: después ya no se sabe dónde estaba.
+        let next = isCurrentRemoved ? current.flatMap { computeNextFocus(for: $0, excluding: removed, preferPrevious: preferPrevious) } : current
+        let remainingSelection = selectedItemURLs.subtracting(removed)
+
+        allFolderContents.removeAll { removed.contains($0.url) }
+        updateFilteredFolderContents()
+
+        activeItemURL = next
+        if isCurrentRemoved || remainingSelection.isEmpty {
+            selectedItemURLs = next.map { [$0] } ?? []
+        } else {
+            selectedItemURLs = remainingSelection
+        }
+        if fullScreenImageURL != nil && isCurrentRemoved { fullScreenImageURL = next }
     }
 
     func performConfirmedDelete() {
         let targets = pendingDeleteURLs
         guard !targets.isEmpty else { return }
         pendingDeleteURLs = []
-
-        let nextURL = computeNextFocus(for: self.fullScreenImageURL ?? self.activeItemURL ?? self.folderContents.first?.url ?? URL(fileURLWithPath: "/"), excluding: Set(targets))
 
         let operationID = UUID()
         fileOperation.cancellationToken = operationID
@@ -688,18 +738,17 @@ class BrowserSession: ObservableObject {
 
             var successCount = 0
             var deletedURLs: [URL] = []
+            var trashed: [MovedItem] = []
             var hasErrors = false
 
             let accessedFlags = targets.map { $0.startAccessingSecurityScopedResource() }
 
             do {
-                _ = try await NSWorkspace.shared.recycle(targets)
+                let locations = try await NSWorkspace.shared.recycle(targets)
+                trashed = locations.map { MovedItem(from: $0.key, to: $0.value) }
                 deletedURLs = targets
                 successCount = targets.count
                 await MainActor.run {
-                    for url in targets {
-                        self.recordOperation(.delete(source: url))
-                    }
                     self.fileOperation.processedCount = successCount
                     self.fileOperation.progress = 1.0
                 }
@@ -711,7 +760,6 @@ class BrowserSession: ObservableObject {
                         deletedURLs.append(url)
                         successCount += 1
                         await MainActor.run {
-                            self.recordOperation(.delete(source: url))
                             self.fileOperation.processedCount = successCount
                             self.fileOperation.progress = Double(successCount) / Double(targets.count)
                         }
@@ -724,16 +772,8 @@ class BrowserSession: ObservableObject {
             }
 
             await MainActor.run {
-                self.allFolderContents.removeAll(where: { deletedURLs.contains($0.url) })
-                self.updateFilteredFolderContents()
-                self.selectedItemURLs = []
-                if let next = nextURL {
-                    self.selectedItemURLs = [next]
-                    self.activeItemURL = next
-                } else {
-                    self.activeItemURL = nil
-                }
-                if self.fullScreenImageURL != nil { self.fullScreenImageURL = nextURL }
+                if !deletedURLs.isEmpty { self.recordOperation(.delete(items: trashed)) }
+                self.removeFromList(Set(deletedURLs))
 
                 if hasErrors {
                     if successCount > 0 {
@@ -763,8 +803,6 @@ class BrowserSession: ObservableObject {
         panel.message = "Choose destination folder"
 
         if panel.runModal() == .OK, let destinationURL = panel.url {
-            let nextURL = computeNextFocus(for: self.activeItemURL ?? self.folderContents.first?.url ?? URL(fileURLWithPath: "/"), excluding: targets)
-
             let operationID = UUID()
             fileOperation.cancellationToken = operationID
 
@@ -821,24 +859,8 @@ class BrowserSession: ObservableObject {
 
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self else { return }
-                        self.allFolderContents.removeAll(where: { movedURLs.contains($0.url) })
-                        if let next = nextURL {
-                            self.activeItemURL = next
-                            self.selectedItemURLs = [next]
-                        } else {
-                            self.activeItemURL = nil
-                            self.selectedItemURLs = []
-                        }
-                        self.updateFilteredFolderContents()
-                        if let next = nextURL {
-                            self.activeItemURL = next
-                            self.selectedItemURLs = [next]
-                        } else {
-                            self.activeItemURL = nil
-                            self.selectedItemURLs = []
-                        }
+                        self.removeFromList(movedURLs)
                         self.updateMetadata(for: self.activeItemURL)
-                        if self.fullScreenImageURL != nil { self.fullScreenImageURL = nextURL }
                         self.fileOperation.reset()
                     }
                 } catch {
@@ -982,12 +1004,6 @@ class BrowserSession: ObservableObject {
         let operationID = UUID()
         fileOperation.cancellationToken = operationID
 
-        // Pre-computar el siguiente foco en el hilo principal antes del movimiento asíncrono
-        let currentFocusURL = self.activeItemURL ?? self.selectedItemURLs.first ?? self.folderContents.first?.url ?? URL(fileURLWithPath: "/")
-        // Si el elemento activo no se mueve (p. ej. archivos soltados desde Finder), conserva el foco.
-        let keepsFocus = self.activeItemURL.map { !urls.contains($0) } ?? false
-        let precomputedNextFocus = keepsFocus ? self.activeItemURL : !isCopy ? computeNextFocus(for: currentFocusURL, excluding: Set(urls), preferPrevious: true) : nil
-
         let urls = withoutPairedRAWs(urls)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -1095,29 +1111,8 @@ class BrowserSession: ObservableObject {
                             completion?()
                             return
                         }
-                        self.allFolderContents.removeAll(where: { successfullyMoved.contains($0.url) })
                         self.resetClickTracking()
-
-                        let targetFocus = precomputedNextFocus ?? self.computeNextFocus(for: currentFocusURL, excluding: successfullyMoved, preferPrevious: true)
-
-                        if let next = targetFocus {
-                            self.activeItemURL = next
-                            self.selectedItemURLs = [next]
-                        } else {
-                            self.activeItemURL = nil
-                            self.selectedItemURLs = []
-                        }
-
-                        self.updateFilteredFolderContents()
-
-                        if let next = targetFocus {
-                            self.activeItemURL = next
-                            self.selectedItemURLs = [next]
-                        } else {
-                            self.activeItemURL = nil
-                            self.selectedItemURLs = []
-                        }
-
+                        self.removeFromList(successfullyMoved, preferPrevious: true)
                         self.updateMetadata(for: self.activeItemURL)
                         self.fileOperation.reset()
                         completion?()
@@ -1132,6 +1127,75 @@ class BrowserSession: ObservableObject {
         }
     }
     
+    // MARK: - Mover desde el visor
+
+    /// Mueve la foto que se está viendo y muestra la siguiente (la anterior si era la última).
+    func moveViewedPhoto(_ url: URL, to destination: URL, completion: @escaping (String) -> Void) {
+        guard !isViewerMoving else { return }
+        isViewerMoving = true
+        let media = mediaItems.map(\.url)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let accessed = destination.startAccessingSecurityScopedResource()
+            defer { if accessed { destination.stopAccessingSecurityScopedResource() } }
+            let result = Result { try PhotoGroup.move(PhotoGroup.files(of: url), to: destination) }
+
+            DispatchQueue.main.async {
+                self.isViewerMoving = false
+                guard case .success(let items) = result else {
+                    completion("❌ No se pudo mover \(url.lastPathComponent)")
+                    return
+                }
+                let gone = Set(items.map { $0.from.standardizedFileURL.path })
+                func stays(_ item: URL) -> Bool { !gone.contains(item.standardizedFileURL.path) }
+                let index = media.firstIndex { $0.standardizedFileURL.path == url.standardizedFileURL.path } ?? 0
+                let next = media.dropFirst(index).first(where: stays) ?? media.prefix(index).last(where: stays)
+
+                self.recordOperation(.move(items: items))
+                if let action = self.undoHistory.last { self.viewerMoves[action.timestamp] = url }
+                self.allFolderContents.removeAll { !stays($0.url) }
+                self.updateFilteredFolderContents()
+                self.activeItemURL = next
+                self.selectedItemURLs = next.map { [$0] } ?? []
+                // Si el visor ya se cerró mientras se movía, no se vuelve a abrir.
+                if self.fullScreenImageURL != nil { self.fullScreenImageURL = next }
+                completion("✅ Movido a \(destination.lastPathComponent) · ⌘Z deshace")
+            }
+        }
+    }
+
+    /// ⌘Z en el visor: solo deshace movimientos hechos desde él, y vuelve a mostrar la foto.
+    func undoViewerMove(completion: @escaping (String) -> Void) {
+        guard !isViewerMoving else { return }
+        guard let action = undoHistory.last, let shown = viewerMoves[action.timestamp],
+              case .move(let items, _) = action.operation else {
+            completion("⚠️ No hay ningún movimiento del visor que deshacer")
+            return
+        }
+        isViewerMoving = true
+        undoHistory.removeLast()
+        canUndo = !undoHistory.isEmpty
+        viewerMoves[action.timestamp] = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failures = 0
+            for item in items {
+                do { try FileManager.default.moveItem(at: item.to, to: item.from) }
+                catch { failures += 1 }
+            }
+            DispatchQueue.main.async {
+                self.isViewerMoving = false
+                if self.fullScreenImageURL != nil, FileManager.default.fileExists(atPath: shown.path) {
+                    self.fullScreenImageURL = shown
+                }
+                self.refresh(selecting: [shown])
+                completion(failures == 0
+                    ? "✅ \(shown.lastPathComponent) regresó"
+                    : "⚠️ No se pudieron regresar \(failures) de \(items.count) archivos")
+            }
+        }
+    }
+
     func saveBookmark(for url: URL) {
         do {
             let bookmarkData = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -1274,15 +1338,24 @@ class BrowserSession: ObservableObject {
             let folderName = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !folderName.isEmpty else { return }
             
-            let newURL = currentDir.appendingPathComponent(folderName)
-            do {
-                try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true, attributes: nil)
-                recordOperation(.createFolder(folderURL: newURL))
-                refresh(selecting: [newURL])
-            } catch {
-                print("Error creating folder: \(error)")
-                NSSound.beep()
-            }
+            createFolder(named: folderName, in: currentDir)
+        }
+    }
+
+    func createFolder(named name: String, in folder: URL) {
+        let newURL = folder.appendingPathComponent(name)
+        guard !FileManager.default.fileExists(atPath: newURL.path) else {
+            NSSound.beep()
+            showNotification("⚠️ Ya existe “\(name)”")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true, attributes: nil)
+            recordOperation(.createFolder(folderURL: newURL))
+            refresh(selecting: [newURL])
+        } catch {
+            print("Error creating folder: \(error)")
+            NSSound.beep()
         }
     }
     
@@ -1620,10 +1693,8 @@ class BrowserSession: ObservableObject {
                     let completed = renamed
                     let failures = failedCount
                     DispatchQueue.main.async { [weak self] in
-                        // Undo solo para renombrado individual, y solo si realmente ocurrió
-                        if moves.count == 1, let item = completed.first {
-                            self?.recordOperation(.rename(from: item.from, to: item.to))
-                        }
+                        // Solo lo que realmente se renombró se puede deshacer
+                        if !completed.isEmpty { self?.recordOperation(.rename(items: completed)) }
                         if failures > 0 {
                             self?.showNotification("⚠️ No se pudo renombrar: \(failures) (¿el nombre ya existe?)")
                         }
@@ -1907,13 +1978,14 @@ class BrowserSession: ObservableObject {
         let folder = destination.folder
         // Un archivo que el filtro del ojo ocultaría no se podría seleccionar.
         if let file = destination.file, !showAllFiles,
-           !["jpg", "jpeg", "png", "gif", "heic", "webp"].contains(file.pathExtension.lowercased()),
-           !FileItem.isVideoURL(file) {
+           !FileItem.imageExtensions.contains(file.pathExtension.lowercased()),
+           !FileItem.isPlayableURL(file) {
             showAllFiles = true
         }
 
         if currentFolderURL?.standardizedFileURL.path == folder.standardizedFileURL.path {
             filterText = ""
+            console.clear()
             refresh(selecting: destination.file.map { [$0] } ?? [])
         } else {
             if let file = destination.file { folderHistory[folder] = file }
@@ -2067,6 +2139,7 @@ class BrowserSession: ObservableObject {
             self.pendingSelection = []
             self.currentFolderURL = url
             self.filterText = ""
+            self.console.clear()
             self.isFilterBarPresented = false
             self.allFolderContents = []
             self.folderContents = []
@@ -2129,7 +2202,7 @@ class BrowserSession: ObservableObject {
 
             var batch: [FileItem] = []
             var allItems: [FileItem] = []
-            let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "heic", "webp"]
+            let imageExtensions = FileItem.imageExtensions
             var otherCountLocal = 0
 
             for fileURL in fileURLs {
@@ -2155,7 +2228,7 @@ class BrowserSession: ObservableObject {
 
                 if !isDirectory {
                     let ext = fileURL.pathExtension.lowercased()
-                    if imageExtensions.contains(ext) || FileItem.videoExtensions.contains(ext) {
+                    if imageExtensions.contains(ext) || FileItem.videoExtensions.contains(ext) || FileItem.audioExtensions.contains(ext) {
                         batch.append(FileItem(url: fileURL, name: fileName, isDirectory: false, creationDate: fileDate, modificationDate: modDate, fileSize: fileSize, isLocal: isLocal, tagColor: tagColor))
                     } else {
                         if showAllFilesLocal {
@@ -2263,17 +2336,21 @@ class BrowserSession: ObservableObject {
     }
 
     /// Asigna o elimina el color de etiqueta de Finder para las URLs dadas y actualiza el estado en vivo.
-    func setTagColor(_ color: FinderColor?, for urls: [URL]) {
+    func setTagColor(_ color: FinderColor?, for urls: [URL], recordsUndo: Bool = true) {
         guard !urls.isEmpty else { return }
+        var previous: [URL: FinderColor?] = [:]
         for targetURL in urls {
+            let oldColor = FinderTagManager.tagColor(for: targetURL)
             do {
                 try FinderTagManager.setTagColor(color, for: targetURL)
+                previous.updateValue(oldColor, forKey: targetURL)
             } catch {
                 print("Error setting tag color for \(targetURL.lastPathComponent): \(error.localizedDescription)")
             }
         }
+        if recordsUndo && !previous.isEmpty { recordOperation(.tag(previous: previous)) }
 
-        let targetSet = Set(urls)
+        let targetSet = Set(previous.keys)
         self.allFolderContents = self.allFolderContents.map { item in
             if targetSet.contains(item.url) {
                 var updated = item
@@ -2355,121 +2432,51 @@ class BrowserSession: ObservableObject {
 
     // MARK: - Folder Partitioning (SMB Friendly)
 
+    /// Reparte todas las fotos de la carpeta en grupos de 100 archivos por nombre, sin importar el filtro ni el orden.
     func partitionCurrentFolder() {
-        guard let folderURL = currentFolderURL else { return }
-        let folderName = folderURL.lastPathComponent
-
-        let images = imageItems
-        guard !images.isEmpty else { return }
-
-        let blockSize = 100
-        let blocks = stride(from: 0, to: images.count, by: blockSize)
-            .map { Array(images[$0..<min($0 + blockSize, images.count)]) }
-
+        guard let folderURL = currentFolderURL, !fileOperation.isActive else { return }
         let operationID = UUID()
         fileOperation.cancellationToken = operationID
+        fileOperation.isActive = true
+        fileOperation.processedCount = 0
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+            let accessed = folderURL.startAccessingSecurityScopedResource()
+            defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
 
-            DispatchQueue.main.async { [weak self] in
-                self?.fileOperation.isActive = true
-                self?.fileOperation.totalCount = blocks.count
-                self?.fileOperation.processedCount = 0
-            }
-
-            var processedCount = 0
-            for block in blocks {
-                if self.fileOperation.cancellationToken != operationID { break }
-
-                let partNum = self.nextAvailablePartitionNumber(in: folderURL, baseName: folderName)
-                let partFolderName = "\(folderName)_\(partNum)"
-                let partFolderURL = folderURL.appendingPathComponent(partFolderName)
-
-                try? FileManager.default.createDirectory(at: partFolderURL,
-                                                         withIntermediateDirectories: false)
-
-                let imageURLs = block.map { $0.url }
-
-                // Realizar movimiento de forma sincrónica en el background thread
-                do {
-                    let fm = FileManager.default
-                    var movedItems: [MovedItem] = []
-
-                    for sourceURL in imageURLs {
-                        let ext = sourceURL.pathExtension.lowercased()
-                        let isJpeg = ext == "jpg" || ext == "jpeg"
-
-                        if isJpeg {
-                            do {
-                                let companionSource = self.findCompanionCR2(for: sourceURL)
-                                let (destJpeg, destRaw) = try self.moveOrCopyImagePair(jpegURL: sourceURL, to: partFolderURL, isCopy: false)
-                                movedItems.append(MovedItem(from: sourceURL, to: destJpeg))
-                                if let companionSource, let destRaw {
-                                    movedItems.append(MovedItem(from: companionSource, to: destRaw))
-                                }
-                            } catch {
-                                print("Error moving JPEG pair \(sourceURL.lastPathComponent): \(error)")
-                            }
-                        } else {
-                            let sourceAccessed = sourceURL.startAccessingSecurityScopedResource()
-
-                            let originalName = sourceURL.deletingPathExtension().lastPathComponent
-                            var finalURL = partFolderURL.appendingPathComponent(sourceURL.lastPathComponent)
-
-                            var counter = 1
-                            while fm.fileExists(atPath: finalURL.path) {
-                                let newName = ext.isEmpty ? "\(originalName)_\(counter)" : "\(originalName)_\(counter).\(ext)"
-                                finalURL = partFolderURL.appendingPathComponent(newName)
-                                counter += 1
-                            }
-
-                            do {
-                                try fm.moveItem(at: sourceURL, to: finalURL)
-                                movedItems.append(MovedItem(from: sourceURL, to: finalURL))
-                            } catch {
-                                print("Error moving file \(sourceURL.lastPathComponent): \(error)")
-                            }
-
-                            if sourceAccessed {
-                                sourceURL.stopAccessingSecurityScopedResource()
-                            }
-                        }
+            let result = try? FolderPartition.run(
+                in: folderURL,
+                imageExtensions: FileItem.imageExtensions,
+                isCancelled: { self?.fileOperation.cancellationToken != operationID },
+                progress: { done, total, name in
+                    DispatchQueue.main.async {
+                        self?.fileOperation.totalCount = total
+                        self?.fileOperation.processedCount = done
+                        self?.fileOperation.progress = Double(done) / Double(total)
+                        self?.fileOperation.currentFile = name
                     }
+                })
 
-                    if !movedItems.isEmpty {
-                        let items = movedItems
-                        DispatchQueue.main.async { [weak self] in
-                            self?.recordOperation(.move(items: items))
-                        }
-                    }
-                } catch {
-                    print("Error in partition block: \(error)")
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.fileOperation.reset()
+                guard let result else {
+                    self.showNotification("❌ No se pudo leer la carpeta")
+                    return
                 }
-
-                processedCount += 1
-                DispatchQueue.main.async { [weak self] in
-                    self?.fileOperation.processedCount = processedCount
-                    self?.fileOperation.progress = Double(processedCount) / Double(blocks.count)
-                    self?.fileOperation.currentFile = "\(partFolderName)"
+                if !result.folders.isEmpty {
+                    self.recordOperation(.move(items: result.moved, createdFolders: result.folders))
                 }
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                self?.refresh()
-                self?.fileOperation.reset()
+                if result.failures > 0 {
+                    self.showNotification("⚠️ \(result.failures) fotos no se pudieron mover y siguen en su lugar")
+                } else if result.folders.isEmpty {
+                    self.showNotification("No hay fotos que repartir")
+                } else {
+                    self.showNotification("✅ \(result.photoCount) fotos en \(result.folders.count) carpetas")
+                }
+                self.refresh()
             }
         }
-    }
-
-    private func nextAvailablePartitionNumber(in folderURL: URL, baseName: String) -> Int {
-        let fm = FileManager.default
-        var num = 1
-
-        while fm.fileExists(atPath: folderURL.appendingPathComponent("\(baseName)_\(num)").path) {
-            num += 1
-        }
-        return num
     }
 
     // MARK: - Undo/Redo Operations
@@ -2528,7 +2535,7 @@ class BrowserSession: ObservableObject {
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             switch action.operation {
-            case .move(let items):
+            case .move(let items, let createdFolders):
                 let fm = FileManager.default
                 var failures = 0
                 for item in items {
@@ -2539,6 +2546,7 @@ class BrowserSession: ObservableObject {
                         print("Could not undo move of \(item.to.lastPathComponent): \(error)")
                     }
                 }
+                createdFolders.forEach { Self.removeIfEmpty($0) }
                 self?.finishUndo(failures == 0
                     ? "✅ Undo: \(action.actionDescription)"
                     : "⚠️ No se pudieron regresar \(failures) de \(items.count) archivos")
@@ -2559,30 +2567,45 @@ class BrowserSession: ObservableObject {
                     ? "✅ Undo: \(action.actionDescription)"
                     : "⚠️ No se pudieron enviar \(failures) copias a la papelera")
 
-            case .rename(let from, let to):
-                do {
-                    try FileManager.default.moveItem(at: to, to: from)
-                    self?.finishUndo("✅ Undo: Restored '\(from.lastPathComponent)'")
-                } catch {
-                    self?.finishUndo("❌ Could not undo rename")
-                }
+            case .rename(let items):
+                let failures = Self.revertRenames(items)
+                self?.finishUndo(failures == 0
+                    ? "✅ Undo: \(action.actionDescription)"
+                    : "⚠️ No se pudo recuperar el nombre de \(failures) de \(items.count) archivos")
 
             case .createFolder(let folderURL):
-                let fm = FileManager.default
-                let contents = try? fm.contentsOfDirectory(atPath: folderURL.path)
-                if contents == [".DS_Store"] {
-                    try? fm.removeItem(at: folderURL.appendingPathComponent(".DS_Store"))
-                }
-                // rmdir solo elimina carpetas vacías; FileManager.removeItem borraría el contenido.
-                if rmdir(folderURL.path) == 0 {
+                if Self.removeIfEmpty(folderURL) {
                     self?.finishUndo("✅ Undo: Deleted folder")
                 } else {
                     self?.finishUndo("❌ Folder not empty, cannot undo")
                 }
 
-            case .delete:
+            case .delete(let items):
+                guard !items.isEmpty else {
+                    self?.finishUndo("⚠️ Restáuralo desde la Papelera")
+                    return
+                }
+                var failures = 0
+                for item in items {
+                    do {
+                        // moveItem falla si el nombre original ya está ocupado; nunca sobrescribe.
+                        try FileManager.default.moveItem(at: item.to, to: item.from)
+                    } catch {
+                        failures += 1
+                        print("Could not restore \(item.from.lastPathComponent) from Trash: \(error)")
+                    }
+                }
+                self?.finishUndo(failures == 0
+                    ? "✅ Undo: \(action.actionDescription)"
+                    : "⚠️ \(failures) de \(items.count) siguen en la Papelera")
+
+            case .tag(let previous):
                 DispatchQueue.main.async {
-                    self?.showNotification("⚠️ Item deleted to Trash. Restore manually from Trash.")
+                    guard let self else { return }
+                    for (color, urls) in Dictionary(grouping: previous.keys, by: { previous[$0] ?? nil }) {
+                        self.setTagColor(color, for: urls, recordsUndo: false)
+                    }
+                    self.finishUndo("✅ Undo: \(action.actionDescription)")
                 }
 
             case .overwrite(let target, let backup):
@@ -2607,6 +2630,50 @@ class BrowserSession: ObservableObject {
                 }
             }
         }
+    }
+
+    @discardableResult
+    nonisolated private static func removeIfEmpty(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        if (try? fm.contentsOfDirectory(atPath: folder.path)) == [".DS_Store"] {
+            try? fm.removeItem(at: folder.appendingPathComponent(".DS_Store"))
+        }
+        // rmdir solo elimina carpetas vacías; FileManager.removeItem borraría el contenido.
+        return rmdir(folder.path) == 0
+    }
+
+    /// Devuelve los nombres originales en dos fases: en un lote, el nombre original de un archivo
+    /// puede ser el nombre actual de otro. Retorna cuántos no se pudieron regresar.
+    nonisolated private static func revertRenames(_ items: [MovedItem]) -> Int {
+        let fm = FileManager.default
+        var failures = 0
+        var pending: [(item: MovedItem, temp: URL)] = []
+        for item in items {
+            let temp = item.to.deletingLastPathComponent()
+                .appendingPathComponent("\(UUID().uuidString)_\(item.to.lastPathComponent)")
+            do {
+                try fm.moveItem(at: item.to, to: temp)
+                pending.append((item, temp))
+            } catch {
+                failures += 1
+                print("Could not undo rename of \(item.to.lastPathComponent): \(error)")
+            }
+        }
+        for (item, temp) in pending {
+            do {
+                try fm.moveItem(at: temp, to: item.from)
+            } catch {
+                failures += 1
+                print("Could not restore name \(item.from.lastPathComponent): \(error)")
+                // Su nombre original ya está ocupado: conserva el que tenía, nunca el temporal.
+                do {
+                    try fm.moveItem(at: temp, to: item.to)
+                } catch {
+                    print("Could not leave temporary name \(temp.lastPathComponent): \(error)")
+                }
+            }
+        }
+        return failures
     }
 
     /// Cierra un undo ya aplicado en disco: avisa y recarga sin cambiar de carpeta.
