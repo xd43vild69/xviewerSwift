@@ -169,6 +169,7 @@ struct SettingsView: View {
                     ShortcutRow(action: "Crop & Straighten", key: "C")
                     ShortcutRow(action: "Copy Image", key: "Cmd + C")
                     ShortcutRow(action: "Open in Photoshop", key: "Cmd + O / F8")
+                    ShortcutRow(action: "Open in Compositor", key: "F9")
                     ShortcutRow(action: "Show Generation Metadata", key: "Option + I")
                     ShortcutRow(action: "Copy Prompt", key: "F3")
                 }

@@ -38,7 +38,7 @@ struct KeyChord: Equatable {
 
     private static let keyNames: [UInt16: String] = [
         36: "Return", 76: "Enter", 48: "Tab", 49: "Space", 51: "Backspace", 117: "Delete", 53: "Esc",
-        122: "F1", 120: "F2", 99: "F3", 100: "F8", 123: "Left", 124: "Right", 125: "Down", 126: "Up", 33: "[", 30: "]"
+        122: "F1", 120: "F2", 99: "F3", 100: "F8", 101: "F9", 123: "Left", 124: "Right", 125: "Down", 126: "Up", 33: "[", 30: "]"
     ]
 
     var label: String {
@@ -60,7 +60,7 @@ enum CommandID: String, CaseIterable {
     case openFolder, selectAll, selectAllWithFolders, copy, paste, pasteMove, delete, undo, newFolder, newFolderWithSelection
     case rename, filter, toggleFilter, duplicate, properties, contextMenu, mountServer, reload, compare
     case sortByName, sortByDate, sortBySize, toggleOtherFiles, toggleList, clearMemory, settings
-    case krita, lightroom, photoshop, finder, terminal
+    case krita, lightroom, photoshop, compositor, finder, terminal
     case moveUp, moveDown, moveLeft, moveRight, open, parentFolder, back, forward, goToPath, first, last
     case toggleSplit, switchPane, swapPanes, copyToOther, moveToOtherOrRename
     case moveToLeft, moveToRight, copyToLeft, copyToRight, compareAcross
@@ -134,6 +134,8 @@ struct AppCommand {
         AppCommand(id: .lightroom, title: "Open with Lightroom", section: .general, consoleName: "lightroom"),
         AppCommand(id: .photoshop, title: "Open with Photoshop", section: .general, consoleName: "photoshop",
                    chords: [KeyChord(code: 100)]),
+        AppCommand(id: .compositor, title: "Open with Compositor", section: .general, consoleName: "compositor",
+                   chords: [KeyChord(code: 101)]),
         AppCommand(id: .finder, title: "Find in Finder", section: .general, consoleName: "finder"),
         AppCommand(id: .terminal, title: "Abrir Terminal aquí", section: .general, consoleName: "term"),
 

@@ -1261,6 +1261,9 @@ struct FullScreenImageView: View {
                 Button { session.openWithPhotoshop(url) } label: {
                     Label("Open with Photoshop", systemImage: "wand.and.stars")
                 }
+                Button { session.openWithCompositor(url) } label: {
+                    Label("Open with Compositor", systemImage: "square.3.layers.3d")
+                }
                 Divider()
                 }
                 Button { session.findInFinder(url) } label: {
@@ -1362,6 +1365,13 @@ struct FullScreenImageView: View {
                     let targetURL = self.session?.fullScreenImageURL ?? self.url
                     if !FileItem.isPlayableURL(targetURL) {
                         self.session?.openWithPhotoshop(targetURL)
+                    }
+                    return nil
+                case 101: // F9 - abrir en Compositor
+                    if event.isARepeat { return nil }
+                    let targetURL = self.session?.fullScreenImageURL ?? self.url
+                    if !FileItem.isPlayableURL(targetURL) {
+                        self.session?.openWithCompositor(targetURL)
                     }
                     return nil
                 case 99: // F3 - Copiar prompt pp13 de ComfyUI
@@ -1875,6 +1885,7 @@ struct GridItemCell: View {
     let openWithKritaAction: (URL) -> Void
     let openWithLightroomAction: (URL) -> Void
     let openWithPhotoshopAction: (URL) -> Void
+    let openWithCompositorAction: (URL) -> Void
     let findInFinderAction: (URL) -> Void
     let renameItemAction: (URL) -> Void
     let showPropertiesAction: (URL) -> Void
@@ -2048,6 +2059,9 @@ struct GridItemCell: View {
                 }
                 Button { openWithPhotoshopAction(item.url) } label: {
                     Label("Open with Photoshop", systemImage: "wand.and.stars")
+                }
+                Button { openWithCompositorAction(item.url) } label: {
+                    Label("Open with Compositor", systemImage: "square.3.layers.3d")
                 }
             }
             if canCompare {
@@ -2504,6 +2518,7 @@ struct WorkspaceView: View {
         case .krita: if let url = target.activeItemURL { target.openWithKrita(url) }
         case .lightroom: if let url = target.activeItemURL { target.openWithLightroom(url) }
         case .photoshop: if let url = target.activeItemURL { target.openWithPhotoshop(url) }
+        case .compositor: if let url = target.activeItemURL { target.openWithCompositor(url) }
         case .finder: if let url = target.activeItemURL { target.findInFinder(url) }
         case .terminal:
             let activeFolder = target.folderContents.first { $0.url == target.activeItemURL && $0.isDirectory }?.url
@@ -2695,6 +2710,7 @@ struct WorkspaceView: View {
                 menu.addItem(handler.item(.krita))
                 menu.addItem(handler.item(.lightroom))
                 menu.addItem(handler.item(.photoshop))
+                menu.addItem(handler.item(.compositor))
             }
         }
 

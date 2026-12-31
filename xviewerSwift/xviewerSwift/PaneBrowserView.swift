@@ -62,6 +62,9 @@ struct PaneBrowserView: View {
                                 openWithPhotoshopAction: { url in
                                     session.openWithPhotoshop(url)
                                 },
+                                openWithCompositorAction: { url in
+                                    session.openWithCompositor(url)
+                                },
                                 findInFinderAction: { url in
                                     session.findInFinder(url)
                                 },

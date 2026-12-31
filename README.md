@@ -66,6 +66,7 @@
 ### 🎨 External Integration
 - **Open with Krita:** Dedicated integration to send images directly to the Krita digital painting application for advanced editing.
 - **Open with Lightroom:** Right-click an image to send its corresponding RAW file directly to Adobe Lightroom for professional color grading. Automatically handles temporary workspace staging.
+- **Open with Compositor:** Press `F9` (grid or full-screen viewer) to send the selected images to Compositor.
 
 ## Market Positioning & Target Audience
 xviewerSwift is uniquely positioned at the intersection of a **lightning-fast image viewer** and a **dual-pane file manager**. 

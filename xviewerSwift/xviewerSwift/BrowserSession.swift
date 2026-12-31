@@ -1377,6 +1377,17 @@ class BrowserSession: ObservableObject {
         )
     }
 
+    func openWithCompositor(_ url: URL) {
+        openItems(
+            url,
+            withBundleIdentifier: "com.d13.compositor.dev",
+            fallbackURL: URL(fileURLWithPath: "/Applications/Compositor d13.app"),
+            appName: "Compositor",
+            // Las compilaciones de Xcode comparten identificador: se abre la copia instalada.
+            prefersFallback: true
+        )
+    }
+
     func findInFinder(_ url: URL) {
         var targets = self.selectedItemURLs
         if !targets.contains(url) {
@@ -1393,7 +1404,7 @@ class BrowserSession: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting(Array(targets))
     }
 
-    private func openItems(_ url: URL, withBundleIdentifier bundleID: String, fallbackURL: URL, appName: String) {
+    private func openItems(_ url: URL, withBundleIdentifier bundleID: String, fallbackURL: URL, appName: String, prefersFallback: Bool = false) {
         var targets = self.selectedItemURLs
         if !targets.contains(url) {
             targets.insert(url)
@@ -1403,7 +1414,9 @@ class BrowserSession: ObservableObject {
             _ = target.startAccessingSecurityScopedResource()
         }
 
-        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) ?? fallbackURL
+        let usesInstalled = prefersFallback && FileManager.default.fileExists(atPath: fallbackURL.path)
+        let appURL = usesInstalled ? fallbackURL
+            : NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) ?? fallbackURL
         let config = NSWorkspace.OpenConfiguration()
         NSWorkspace.shared.open(Array(targets), withApplicationAt: appURL, configuration: config) { _, error in
             for target in targets {
